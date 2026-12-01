@@ -136,7 +136,7 @@ function bwrSync() {
   try {
     api = new BwrApi_();
     store = new BwrStore_();
-    const installTypes = bwrInstallTypeIds_();
+    const installTypes = bwrInstallTypeIds_(api);
     const today = bwrToday_();
     const scanned = store.state('lastScannedDay');
     const backfilling = !store.state('backfillDone');
@@ -1097,11 +1097,34 @@ function bwrDashChart_(sh, type, ranges, title, row, col, width, height) {
  * Helpers
  * ========================================================================= */
 
-function bwrInstallTypeIds_() {
-  const v = PropertiesService.getScriptProperties().getProperty('BWR_INSTALL_TASK_TYPE_IDS') || '';
+/**
+ * Install task type ids. Uses Script Property BWR_INSTALL_TASK_TYPE_IDS; when it is empty and an api is given,
+ * looks the types up in Striven by name (the way cf_taskmapping matches install tasks), saves the ids to the property
+ * and logs them, so the first sync doesn't need bwrSelfTest first. Names like "Pre-Install" or "Install Reminder" are skipped.
+ */
+function bwrInstallTypeIds_(api) {
+  const props = PropertiesService.getScriptProperties();
+  const v = props.getProperty('BWR_INSTALL_TASK_TYPE_IDS') || '';
   const ids = v.split(',').map(s => Number(s.trim())).filter(n => n > 0);
-  if (!ids.length) throw new Error('Set Script Property BWR_INSTALL_TASK_TYPE_IDS (run bwrSelfTest to list task types).');
-  return ids;
+  if (ids.length) return ids;
+  if (!api) throw new Error('Set Script Property BWR_INSTALL_TASK_TYPE_IDS (run bwrSelfTest to list task types).');
+  const res = api.get('/v2/tasks/types?active=true');
+  const types = Array.isArray(res) ? res : (res && res.Data) || [];
+  const hits = types.filter(t => bwrIsInstallTypeName_(t.Name));
+  if (!hits.length) {
+    throw new Error('No install task type found by name; set BWR_INSTALL_TASK_TYPE_IDS. Active types: ' +
+      types.map(t => t.Id + ' ' + t.Name).join(', ').slice(0, 400));
+  }
+  const found = hits.map(t => Number(t.Id)).filter(n => n > 0);
+  props.setProperty('BWR_INSTALL_TASK_TYPE_IDS', found.join(','));
+  Logger.log('BWR_INSTALL_TASK_TYPE_IDS set automatically to ' + hits.map(t => t.Id + ' (' + t.Name + ')').join(', '));
+  return found;
+}
+
+/** True for "Install", "Installation", "Gas Install", "Installs"; false for pre-install, reminders, inspections, removals. */
+function bwrIsInstallTypeName_(name) {
+  const n = String(name || '').toLowerCase();
+  return /\binstall(ation|s)?\b/.test(n) && !/\bpre[\s-]?install|reminder|inspect|uninstall|removal/.test(n);
 }
 
 function bwrRecipients_() {
