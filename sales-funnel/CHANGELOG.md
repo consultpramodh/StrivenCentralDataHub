@@ -48,6 +48,18 @@ The report model (`bwrBuildModel_`) is unchanged from v2; v3 only adds `bwrLoadM
 
 Upgrading from v2: replace the script file, then run `bwrRefreshDashboard()` once.
 
+### v3 hardening after the first live run (2026-12-01)
+The first live `bwrSync()` ran for 30 minutes and was killed with nothing saved. The cause was almost certainly a date
+filter Striven ignored, so each "one day" search paged through the whole history. Changes:
+- **Clock checks everywhere**: every API call, page, batch and retry wait checks the 5-minute budget. A run that hits
+  it stops cleanly, saves, and logs `BACKFILL IN PROGRESS - run again`.
+- **Saved after every 5-day block**, not only at the end of the scan.
+- **Ignored-filter guard**: a one-day search with more than `SANITY_DAY_MAX` (400) records stops the run with a message
+  naming the search, before any of that block is stored.
+- **`bwrDiagnoseFilters()`**: tries each order/task filter spelling once (1 record per call, about 30 calls, writes nothing)
+  and logs Striven's TotalCount for each against the unfiltered total, plus the fields on a sample row.
+- **Install task types detected by name** when `BWR_INSTALL_TASK_TYPE_IDS` is empty (found 92, 106, 115 in production).
+
 ## v2 — 2026-12-01
 
 ### Sync reliability

@@ -47,7 +47,8 @@ const BWR = {
   INVOICE_RECHECK_DAYS: 7,  // a Full order whose final invoice could not be found is retried this often
   INVOICE_REFRESH_DAYS: 7,  // how often open (not fully invoiced) orders are re-read in case invoicing didn't bump LastUpdated
   INVOICE_REFRESH_LOOKBACK: 180, // ...limited to orders approved within this many days
-  DETAIL_MAX_FAILS: 3,      // a record whose detail fetch fails this many runs in a row is parked (NeedsDetail = 'FAILED')
+  DETAIL_MAX_FAILS: 3,
+  SANITY_DAY_MAX: 400,      // a one-day search returning more than this means Striven ignored the date filter: stop, don't page      // a record whose detail fetch fails this many runs in a row is parked (NeedsDetail = 'FAILED')
   STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
   INVOICE_STATUS: { NO: 167, PARTIAL: 168, FULL: 169 },
@@ -125,6 +126,68 @@ function bwrSelfTest() {
   log('API calls used: ' + api.calls);
 }
 
+/**
+ * Tries each date/type filter spelling once (1 record per call, about 30 calls) over the last 7 days and logs the
+ * TotalCount Striven returns, next to the unfiltered total. A filter Striven honours gives a much smaller number than
+ * "no filter"; one it ignores gives the same number. Also logs the fields on one search row of each kind.
+ * Writes nothing. Run it, then send the log.
+ */
+function bwrDiagnoseFilters() {
+  const api = new BwrApi_(Date.now() + 5 * 60 * 1000);
+  const today = bwrToday_(), from = bwrAddDays_(today, -7);
+  const T = { DateFrom: from + 'T00:00:00', DateTo: today + 'T23:59:59' };
+  const D = { DateFrom: from, DateTo: today };
+  const log = m => Logger.log(m);
+  const probe = (label, path, filters, showRow) => {
+    const t0 = Date.now();
+    try {
+      const r = api.request_('post', path, Object.assign({ PageIndex: 0, PageSize: 1 }, filters)) || {};
+      const total = r.TotalCount !== undefined ? r.TotalCount : '?';
+      log((label + ':').padEnd(58) + String(total).padStart(8) + '   (' + (Date.now() - t0) + ' ms)');
+      const row = (r.Data || [])[0];
+      if (showRow && row) log('    row fields: ' + JSON.stringify(row).slice(0, 600));
+      return total;
+    } catch (e) {
+      log((label + ':').padEnd(58) + '   ERROR ' + String(e.message || e).slice(0, 160));
+      return null;
+    }
+  };
+  const SO = '/v1/sales-orders/search', TK = '/v2/tasks/search';
+  log('=== Sales orders (last 7 days: ' + from + ' to ' + today + ') ===');
+  probe('SO no filter', SO, {}, true);
+  probe('SO DateCreatedRange (date+time)', SO, { DateCreatedRange: T });
+  probe('SO DateCreatedRange (date only)', SO, { DateCreatedRange: D });
+  probe('SO CreatedDateRange', SO, { CreatedDateRange: T });
+  probe('SO DateCreatedFrom/To', SO, { DateCreatedFrom: T.DateFrom, DateCreatedTo: T.DateTo });
+  probe('SO OrderDateRange', SO, { OrderDateRange: T });
+  probe('SO LastUpdatedDateRange', SO, { LastUpdatedDateRange: T });
+  probe('SO StatusChangedTo Approved + StatusChangedDateRange', SO, { StatusChangedTo: BWR.STATUS.APPROVED, StatusChangedDateRange: T });
+  probe('SO StatusChangedTo Approved only', SO, { StatusChangedTo: BWR.STATUS.APPROVED });
+  probe('SO StatusChangedDateRange only', SO, { StatusChangedDateRange: T });
+  probe('SO Status = Approved (current)', SO, { Status: BWR.STATUS.APPROVED });
+  probe('SO StatusIds [Approved] (current)', SO, { StatusIds: [BWR.STATUS.APPROVED] });
+
+  const ids = (PropertiesService.getScriptProperties().getProperty('BWR_INSTALL_TASK_TYPE_IDS') || '92').split(',').map(Number).filter(Boolean);
+  const id = ids[0];
+  log('=== Tasks (install type ' + id + ') ===');
+  probe('Task no filter', TK, {}, true);
+  probe('Task TaskType: id', TK, { TaskType: id });
+  probe('Task TaskTypeId: id', TK, { TaskTypeId: id });
+  probe('Task TaskTypes: [id]', TK, { TaskTypes: [id] });
+  probe('Task TaskTypeIds: [id]', TK, { TaskTypeIds: [id] });
+  probe('Task TaskType: {Id}', TK, { TaskType: { Id: id } });
+  probe('Task TaskType + DateCreatedFrom/To', TK, { TaskType: id, DateCreatedFrom: T.DateFrom, DateCreatedTo: T.DateTo });
+  probe('Task TaskType + DateCreatedRange', TK, { TaskType: id, DateCreatedRange: T });
+  probe('Task TaskType + StatusChangedTo Done + ...DateFrom/To', TK, { TaskType: id, StatusChangedTo: BWR.TASK.DONE, StatusChangedDateFrom: T.DateFrom, StatusChangedDateTo: T.DateTo });
+  probe('Task TaskType + StatusChangedTo Done + ...DateRange', TK, { TaskType: id, StatusChangedTo: BWR.TASK.DONE, StatusChangedDateRange: T });
+  probe('Task TaskType + Status Done (current)', TK, { TaskType: id, Status: BWR.TASK.DONE });
+  probe('Task TaskType + LastUpdatedDateFrom/To', TK, { TaskType: id, LastUpdatedDateFrom: T.DateFrom, LastUpdatedDateTo: T.DateTo });
+  probe('Task TaskType + LastUpdatedDateRange', TK, { TaskType: id, LastUpdatedDateRange: T });
+  probe('Task TaskType + DueDateFrom/To', TK, { TaskType: id, DueDateFrom: T.DateFrom, DueDateTo: T.DateTo });
+  probe('Task TaskType + StartDateRange', TK, { TaskType: id, StartDateRange: T });
+  log('API calls: ' + api.calls + '. Send this whole log to Pramodh / Claude.');
+}
+
 /** Daily sync. Safe to run any time; resumes an unfinished backfill. */
 function bwrSync() {
   const started = Date.now();
@@ -134,7 +197,7 @@ function bwrSync() {
   let api = null, store = null;
   let msg = '', rowsOut = 0, ok = true;
   try {
-    api = new BwrApi_();
+    api = new BwrApi_(deadline);
     store = new BwrStore_();
     const installTypes = bwrInstallTypeIds_(api);
     const today = bwrToday_();
@@ -166,9 +229,16 @@ function bwrSync() {
           if (!backfilling) items.push({ tag: ['taskUpdated', d], path: '/v2/tasks/search', filters: { TaskType: typeId, LastUpdatedDateFrom: f.from, LastUpdatedDateTo: f.to } });
         });
       });
+      items.forEach(it => { it.maxTotal = BWR.SANITY_DAY_MAX; });
       const results = api.searchMany(items);
       const failed = results.filter(r => r.failed);
       if (failed.length) throw new Error('Search failed for ' + failed[0].tag.join(' ') + ': ' + failed[0].error);
+      const suspect = results.filter(r => r.suspectTotal);
+      if (suspect.length) {
+        throw new Error('Striven ignored the filter on the "' + suspect[0].tag[0] + '" search: one day (' + suspect[0].tag[1] + ') returned ' +
+          suspect[0].suspectTotal + ' records. Nothing from this block was saved. Run bwrDiagnoseFilters() and send its log. ' +
+          'Other suspect searches: ' + suspect.slice(1).map(r => r.tag[0] + '=' + r.suspectTotal).join(', '));
+      }
       results.forEach(res => {
         const kind = res.tag[0], d = res.tag[1];
         rowsSeen += res.rows.length;
@@ -184,6 +254,7 @@ function bwrSync() {
       day = bwrAddDays_(chunk[chunk.length - 1], 1);
       store.setState('lastScannedDay', chunk[chunk.length - 1]);
       days += chunk.length;
+      store.save(); // every block is kept, even if the run is stopped later
     }
     if (day > today && backfilling) store.setState('backfillDone', today);
 
@@ -241,6 +312,14 @@ function bwrSync() {
       catch (e) { msg += '; dashboard FAILED: ' + String(e && e.message || e).slice(0, 150); }
     }
   } catch (e) {
+    if (bwrIsTimeUp_(e)) {
+      // Normal for a long backfill: save what we have and let the next run continue.
+      try { if (store) store.save(); } catch (e2) { msg += ' | save failed: ' + e2; }
+      msg = 'Stopped at the time limit; scanned to ' + (store ? store.state('lastScannedDay') : '?') +
+        (store && store.state('backfillDone') ? '' : '; BACKFILL IN PROGRESS - run again');
+      Logger.log(msg);
+      return;
+    }
     ok = false;
     msg = String(e && e.message || e);
     try { if (store) store.save(); } catch (e2) { msg += ' | save failed: ' + e2; }
@@ -281,10 +360,21 @@ function bwrLastPeriodEnd_() {
  * Striven API client
  * ========================================================================= */
 
-function BwrApi_() {
+function BwrApi_(deadline) {
   this.calls = 0;
   this.token = null;
+  this.deadline = deadline || 0; // epoch ms; 0 = no limit. Past it, every call throws BWR_TIMEUP (caught by bwrSync).
 }
+
+BwrApi_.prototype.checkTime_ = function () {
+  if (this.deadline && Date.now() > this.deadline) throw new Error('BWR_TIMEUP');
+};
+BwrApi_.prototype.sleep_ = function (ms) {
+  const left = this.deadline ? this.deadline - Date.now() : ms;
+  if (left <= 0) throw new Error('BWR_TIMEUP');
+  Utilities.sleep(Math.min(ms, left));
+};
+function bwrIsTimeUp_(e) { return String(e && e.message || e).indexOf('BWR_TIMEUP') === 0; }
 
 BwrApi_.prototype.auth_ = function () {
   const cache = CacheService.getScriptCache();
@@ -312,6 +402,7 @@ BwrApi_.prototype.auth_ = function () {
 BwrApi_.prototype.request_ = function (method, path, body) {
   if (!this.token) this.auth_();
   for (let attempt = 0; attempt < 6; attempt++) {
+    this.checkTime_();
     const opts = {
       method: method,
       headers: { Authorization: 'Bearer ' + this.token, Accept: 'application/json' },
@@ -334,7 +425,7 @@ BwrApi_.prototype.request_ = function (method, path, body) {
       const h = res.getHeaders();
       const ra = Number(h['Retry-After'] || h['retry-after']); // NaN when absent or sent as an HTTP date
       const wait = isFinite(ra) && ra > 0 ? ra : Math.pow(2, attempt);
-      Utilities.sleep(Math.min(Math.max(wait, 1), 60) * 1000);
+      this.sleep_(Math.min(Math.max(wait, 1), 60) * 1000);
       continue;
     }
     throw new Error('Striven ' + method.toUpperCase() + ' ' + path + ' -> ' + code + ': ' + res.getContentText().slice(0, 300));
@@ -354,6 +445,7 @@ BwrApi_.prototype.many = function (reqs) {
   if (!this.token) this.auth_();
   const out = new Array(reqs.length);
   for (let i = 0; i < reqs.length; i += BWR.BATCH) {
+    this.checkTime_();
     const batch = reqs.slice(i, i + BWR.BATCH);
     const res = UrlFetchApp.fetchAll(batch.map(r => {
       const o = { url: BWR.API + r.path, method: r.method, muteHttpExceptions: true,
@@ -365,10 +457,11 @@ BwrApi_.prototype.many = function (reqs) {
     res.forEach((x, j) => {
       const code = x.getResponseCode();
       if (code >= 200 && code < 300) { const t = x.getContentText(); out[i + j] = t ? bwrPascal_(JSON.parse(t)) : null; return; }
-      if (code === 429) Utilities.sleep(2000);
+      if (code === 429) this.sleep_(2000);
       try {
         out[i + j] = this.request_(batch[j].method, batch[j].path, batch[j].body); // retry alone (handles 401/429/5xx)
       } catch (e) {
+        if (bwrIsTimeUp_(e)) throw e;
         const m = String(e && e.message || e);
         const c = m.match(/-> (\d{3}):/);
         out[i + j] = { __failed: true, Code: c ? Number(c[1]) : 0, Error: m.slice(0, 300) };
@@ -381,7 +474,9 @@ BwrApi_.prototype.many = function (reqs) {
 /**
  * Parallel searches. items: [{path, filters, tag}]. Page 0 of every search runs in parallel;
  * the rare search with more than one page fetches its remaining pages one at a time.
- * Returns [{tag, rows, failed?, error?}].
+ * An item with maxTotal whose TotalCount is above it is NOT paged: it comes back with suspectTotal set
+ * (a one-day search that big means the date filter was ignored).
+ * Returns [{tag, rows, total, failed?, error?, suspectTotal?}].
  */
 BwrApi_.prototype.searchMany = function (items) {
   const first = this.many(items.map(it => ({ method: 'post', path: it.path,
@@ -391,13 +486,15 @@ BwrApi_.prototype.searchMany = function (items) {
     if (res.__failed) return { tag: it.tag, rows: [], failed: true, error: res.Error };
     let rows = (res.Data || res.data || []).slice();
     const total = Number(res.TotalCount || res.totalCount || 0);
+    if (it.maxTotal && total > it.maxTotal) return { tag: it.tag, rows: [], total: total, suspectTotal: total };
     for (let page = 1; rows.length < total && page < 200; page++) {
+      this.checkTime_();
       const r = this.request_('post', it.path, Object.assign({ PageIndex: page, PageSize: BWR.PAGE_SIZE }, it.filters)) || {};
       const d = r.Data || r.data || [];
       if (!d.length) break;
       rows = rows.concat(d);
     }
-    return { tag: it.tag, rows: rows };
+    return { tag: it.tag, rows: rows, total: total };
   });
 };
 
