@@ -72,6 +72,18 @@ first sync never finished. Changes:
   task detail's fields so that field can be confirmed.
 - Last-updated searches have their own guard (3,000 per day) because bulk edits can spike them.
 
+### Throughput after the second live run (2026-12-01)
+The second live run scanned 20 days in 5 minutes: 165 calls in 303 s, mostly waiting. Changes:
+- **25-minute run budget** (was 5). The Hub is on Google Workspace (the first run lasted 1,802 s), which allows 30-minute
+  executions. Override with Script Property `BWR_MAX_RUN_MIN` (e.g. `5` on a consumer account).
+- **Rate-limit pacing**: after a 429 the client switches to a steady rate (about 55/min to start; slower only if Striven
+  still refuses 20 s later), uses smaller batches, and speeds back up after 50 successes in a row. Retries wait out a
+  rate limit within the run budget instead of failing the search.
+- While paced, the scan works **one day per block**, so every finished day is saved.
+- Every sync log line now ends with `API: … calls, … rate-limited (429), slept …s, waiting on Striven …s`.
+- After the backfill, the log says `DETAILS PENDING - run again` until every order and task detail is loaded.
+- Tested against a mock Striven limited to 60 requests/minute: full 6-month backfill in 3 runs.
+
 ## v2 — 2026-12-01
 
 ### Sync reliability

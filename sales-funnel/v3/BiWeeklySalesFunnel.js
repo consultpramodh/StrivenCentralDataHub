@@ -43,7 +43,9 @@ const BWR = {
   PAGE_SIZE: 100,
   BATCH: 10,                // parallel requests per UrlFetchApp.fetchAll batch
   SCAN_CHUNK_DAYS: 5,       // days scanned per parallel batch
-  MAX_RUN_MS: 5 * 60 * 1000, // stop before Apps Script's 6-minute limit; next run resumes
+  // Run budget. Google Workspace allows 30-minute executions (the Hub's first run lasted 1,802 s before it was stopped),
+  // so the default is 25 min. Set Script Property BWR_MAX_RUN_MIN to 5 on a consumer account (6-minute limit).
+  MAX_RUN_MS: 25 * 60 * 1000,
   INVOICE_RECHECK_DAYS: 7,  // a Full order whose final invoice could not be found is retried this often
   INVOICE_REFRESH_DAYS: 7,  // how often open (not fully invoiced) orders are re-read in case invoicing didn't bump LastUpdated
   INVOICE_REFRESH_LOOKBACK: 180, // ...limited to orders approved within this many days
@@ -196,6 +198,8 @@ function bwrDiagnoseFilters() {
 /** Daily sync. Safe to run any time; resumes an unfinished backfill. */
 function bwrSync() {
   const started = Date.now();
+  const runMin = Number(PropertiesService.getScriptProperties().getProperty('BWR_MAX_RUN_MIN'));
+  if (runMin > 0) BWR.MAX_RUN_MS = Math.min(runMin, 28) * 60 * 1000;
   const deadline = started + BWR.MAX_RUN_MS;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return;
@@ -220,7 +224,9 @@ function bwrSync() {
     let rowsSeen = 0;
     while (day <= today && Date.now() - started < BWR.MAX_RUN_MS * 0.6) {
       const chunk = [];
-      for (let k = 0; k < BWR.SCAN_CHUNK_DAYS && bwrAddDays_(day, k) <= today; k++) chunk.push(bwrAddDays_(day, k));
+      // While Striven is rate-limiting us, scan one day at a time so every finished day is saved.
+      const chunkDays = api.minIntervalMs ? 1 : BWR.SCAN_CHUNK_DAYS;
+      for (let k = 0; k < chunkDays && bwrAddDays_(day, k) <= today; k++) chunk.push(bwrAddDays_(day, k));
       const items = [];
       chunk.forEach(d => {
         const range = bwrRange_(d), f = bwrTaskRange_(d);
@@ -319,7 +325,10 @@ function bwrSync() {
     msg = 'Scanned ' + days + ' day(s) to ' + store.state('lastScannedDay') + '; order details ' + o + '/' + orderIds.length +
       '; task details ' + t + '/' + taskIds.length + (detailFails ? ' (' + detailFails + ' failed)' : '') +
       '; invoiced dates ' + inv + (refreshed ? '; re-read ' + refreshed + ' open-invoicing orders' : '') +
-      (store.state('backfillDone') ? '' : '; BACKFILL IN PROGRESS - run again');
+      (store.state('backfillDone') ? '' : '; BACKFILL IN PROGRESS - run again') +
+      (store.state('backfillDone') && (store.ordersNeedingDetail().length || store.tasksNeedingDetail().length)
+        ? '; DETAILS PENDING (' + store.ordersNeedingDetail().length + ' orders, ' + store.tasksNeedingDetail().length + ' tasks) - run again' : '') +
+      ' | ' + api.statsLine();
 
     // 4. Dashboard: refreshed once the backfill is done, if there is time left. A failure here never fails the sync.
     if (store.state('backfillDone') && Date.now() < deadline + 30 * 1000) {
@@ -331,7 +340,7 @@ function bwrSync() {
       // Normal for a long backfill: save what we have and let the next run continue.
       try { if (store) store.save(); } catch (e2) { msg += ' | save failed: ' + e2; }
       msg = 'Stopped at the time limit; scanned to ' + (store ? store.state('lastScannedDay') : '?') +
-        (store && store.state('backfillDone') ? '' : '; BACKFILL IN PROGRESS - run again');
+        (store && store.state('backfillDone') ? '' : '; BACKFILL IN PROGRESS - run again') + ' | ' + api.statsLine();
       Logger.log(msg);
       return;
     }
@@ -379,7 +388,21 @@ function BwrApi_(deadline) {
   this.calls = 0;
   this.token = null;
   this.deadline = deadline || 0; // epoch ms; 0 = no limit. Past it, every call throws BWR_TIMEUP (caught by bwrSync).
+  this.batch = BWR.BATCH;        // parallel requests per batch; halved (down to 2) whenever Striven rate-limits us
+  this.minIntervalMs = 0;        // 0 = full speed. After a 429: average spacing between requests (a steady rate, not bursts)
+  this.nextAt = 0;               // earliest time the next request may go out while pacing
+  this.okStreak = 0;             // successful requests since the last 429; a long streak speeds back up
+  this.lastSlowAt = 0;           // when the pace was last reduced (one burst of 429s counts once)
+  this.stats = { r429: 0, r5xx: 0, sleepMs: 0, waitMs: 0, maxPages: 0, maxPagesTag: '' };
 }
+
+/** One line for the usage log: where the time went. */
+BwrApi_.prototype.statsLine = function () {
+  const s = this.stats;
+  return 'API: ' + this.calls + ' calls, ' + s.r429 + ' rate-limited (429), ' + s.r5xx + ' server errors, slept ' +
+    Math.round(s.sleepMs / 1000) + 's, waiting on Striven ' + Math.round(s.waitMs / 1000) + 's, batch size now ' + this.batch + (this.minIntervalMs ? ', pacing 1 request per ' + (this.minIntervalMs / 1000).toFixed(1) + 's' : '') +
+    (s.maxPages > 1 ? ', biggest search ' + s.maxPages + ' pages (' + s.maxPagesTag + ')' : '');
+};
 
 BwrApi_.prototype.checkTime_ = function () {
   if (this.deadline && Date.now() > this.deadline) throw new Error('BWR_TIMEUP');
@@ -387,7 +410,9 @@ BwrApi_.prototype.checkTime_ = function () {
 BwrApi_.prototype.sleep_ = function (ms) {
   const left = this.deadline ? this.deadline - Date.now() : ms;
   if (left <= 0) throw new Error('BWR_TIMEUP');
-  Utilities.sleep(Math.min(ms, left));
+  const t = Math.min(ms, left);
+  this.stats.sleepMs += t;
+  Utilities.sleep(t);
 };
 function bwrIsTimeUp_(e) { return String(e && e.message || e).indexOf('BWR_TIMEUP') === 0; }
 
@@ -416,18 +441,25 @@ BwrApi_.prototype.auth_ = function () {
 
 BwrApi_.prototype.request_ = function (method, path, body) {
   if (!this.token) this.auth_();
-  for (let attempt = 0; attempt < 6; attempt++) {
+  // Rate limits (429) and server errors are retried for as long as the run's time budget allows (the deadline stops it);
+  // other errors throw at once.
+  for (let attempt = 0; attempt < 12; attempt++) {
     this.checkTime_();
+    this.pace_(1);
     const opts = {
       method: method,
       headers: { Authorization: 'Bearer ' + this.token, Accept: 'application/json' },
       muteHttpExceptions: true,
     };
     if (body) { opts.contentType = 'application/json'; opts.payload = JSON.stringify(body); }
+    const t0 = Date.now();
     const res = UrlFetchApp.fetch(BWR.API + path, opts);
+    this.stats.waitMs += Date.now() - t0;
     this.calls++;
     const code = res.getResponseCode();
+    if (code === 429) this.stats.r429++; else if (code >= 500) this.stats.r5xx++;
     if (code >= 200 && code < 300) {
+      this.ok_(1);
       const txt = res.getContentText();
       return txt ? bwrPascal_(JSON.parse(txt)) : null;
     }
@@ -439,7 +471,8 @@ BwrApi_.prototype.request_ = function (method, path, body) {
     if (code === 429 || code >= 500) {
       const h = res.getHeaders();
       const ra = Number(h['Retry-After'] || h['retry-after']); // NaN when absent or sent as an HTTP date
-      const wait = isFinite(ra) && ra > 0 ? ra : Math.pow(2, attempt);
+      if (code === 429) this.slowDown_();
+      const wait = isFinite(ra) && ra > 0 ? ra : Math.min(Math.pow(2, attempt + 1), 15);
       this.sleep_(Math.min(Math.max(wait, 1), 60) * 1000);
       continue;
     }
@@ -451,6 +484,36 @@ BwrApi_.prototype.request_ = function (method, path, body) {
 BwrApi_.prototype.get = function (path) { return this.request_('get', path); };
 
 /**
+ * Rate pacing. After a 429 the client keeps an average of one request per minIntervalMs (starting at ~55/min, slower by
+ * 1.5x on each further 429, at most one per 5s) and sends smaller batches. Every 50 successes in a row it speeds up 20%,
+ * back to full speed once the spacing drops under 0.2s.
+ */
+BwrApi_.prototype.slowDown_ = function () {
+  this.okStreak = 0;
+  // A burst of 429s (several requests in flight when the limit hit) counts as one signal: only slow down again if
+  // Striven still refuses 20s after the last slowdown, i.e. the current pace itself is too fast.
+  if (this.minIntervalMs && Date.now() - this.lastSlowAt < 20000) return;
+  this.lastSlowAt = Date.now();
+  this.batch = Math.max(2, Math.floor(this.batch / 2));
+  this.minIntervalMs = Math.min(this.minIntervalMs ? Math.round(this.minIntervalMs * 1.5) : 1100, 5000);
+};
+BwrApi_.prototype.pace_ = function (n) {
+  if (!this.minIntervalMs) return;
+  const wait = this.nextAt - Date.now();
+  if (wait > 0) this.sleep_(wait);
+  this.nextAt = Math.max(Date.now(), this.nextAt) + n * this.minIntervalMs;
+};
+BwrApi_.prototype.ok_ = function (n) {
+  if (!this.minIntervalMs) return;
+  this.okStreak += n;
+  if (this.okStreak >= 50) {
+    this.okStreak = 0;
+    this.minIntervalMs = Math.round(this.minIntervalMs * 0.8);
+    if (this.minIntervalMs < 200) { this.minIntervalMs = 0; this.batch = BWR.BATCH; }
+  }
+};
+
+/**
  * Runs many requests in parallel (UrlFetchApp.fetchAll, BWR.BATCH at a time).
  * reqs: [{method:'get'|'post', path, body?}]. Failed ones retry one at a time through request_().
  * Returns parsed bodies in the same order. A request that still fails (e.g. 404 for a deleted record)
@@ -459,20 +522,38 @@ BwrApi_.prototype.get = function (path) { return this.request_('get', path); };
 BwrApi_.prototype.many = function (reqs) {
   if (!this.token) this.auth_();
   const out = new Array(reqs.length);
-  for (let i = 0; i < reqs.length; i += BWR.BATCH) {
+  for (let i = 0; i < reqs.length;) {
     this.checkTime_();
-    const batch = reqs.slice(i, i + BWR.BATCH);
+    const batch = reqs.slice(i, i + this.batch);
+    this.pace_(batch.length);
+    const t0 = Date.now();
     const res = UrlFetchApp.fetchAll(batch.map(r => {
       const o = { url: BWR.API + r.path, method: r.method, muteHttpExceptions: true,
         headers: { Authorization: 'Bearer ' + this.token, Accept: 'application/json' } };
       if (r.body) { o.contentType = 'application/json'; o.payload = JSON.stringify(r.body); }
       return o;
     }));
+    this.stats.waitMs += Date.now() - t0;
     this.calls += batch.length;
+    const retry = [];
+    let limited = 0, waitHint = 0;
     res.forEach((x, j) => {
       const code = x.getResponseCode();
-      if (code >= 200 && code < 300) { const t = x.getContentText(); out[i + j] = t ? bwrPascal_(JSON.parse(t)) : null; return; }
-      if (code === 429) this.sleep_(2000);
+      if (code >= 200 && code < 300) { this.ok_(1); const t = x.getContentText(); out[i + j] = t ? bwrPascal_(JSON.parse(t)) : null; return; }
+      if (code === 429) {
+        limited++;
+        const h = x.getHeaders(); const ra = Number(h['Retry-After'] || h['retry-after']);
+        if (isFinite(ra) && ra > waitHint) waitHint = ra;
+      } else if (code >= 500) this.stats.r5xx++;
+      retry.push(j);
+    });
+    if (limited) {
+      // Rate-limited: wait once for the whole batch (not once per request) and send smaller batches from now on.
+      this.stats.r429 += limited;
+      this.slowDown_();
+      this.sleep_(Math.min(Math.max(waitHint || 5, 1), 60) * 1000);
+    }
+    retry.forEach(j => {
       try {
         out[i + j] = this.request_(batch[j].method, batch[j].path, batch[j].body); // retry alone (handles 401/429/5xx)
       } catch (e) {
@@ -482,6 +563,7 @@ BwrApi_.prototype.many = function (reqs) {
         out[i + j] = { __failed: true, Code: c ? Number(c[1]) : 0, Error: m.slice(0, 300) };
       }
     });
+    i += batch.length;
   }
   return out;
 };
@@ -502,6 +584,8 @@ BwrApi_.prototype.searchMany = function (items) {
     let rows = (res.Data || res.data || []).slice();
     const total = Number(res.TotalCount || res.totalCount || 0);
     if (it.maxTotal && total > it.maxTotal) return { tag: it.tag, rows: [], total: total, suspectTotal: total };
+    const pages = Math.ceil(total / BWR.PAGE_SIZE);
+    if (pages > this.stats.maxPages) { this.stats.maxPages = pages; this.stats.maxPagesTag = (it.tag || []).join(' ') + ', ' + total + ' rows'; }
     for (let page = 1; rows.length < total && page < 200; page++) {
       this.checkTime_();
       const r = this.request_('post', it.path, Object.assign({ PageIndex: page, PageSize: BWR.PAGE_SIZE }, it.filters)) || {};
