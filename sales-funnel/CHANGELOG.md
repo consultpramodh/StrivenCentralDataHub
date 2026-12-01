@@ -60,6 +60,18 @@ filter Striven ignored, so each "one day" search paged through the whole history
   and logs Striven's TotalCount for each against the unfiltered total, plus the fields on a sample row.
 - **Install task types detected by name** when `BWR_INSTALL_TASK_TYPE_IDS` is empty (found 92, 106, 115 in production).
 
+### Task searches rebuilt from the live filter test (2026-12-01)
+`bwrDiagnoseFilters()` on the live API showed: sales-order `DateCreatedRange`, `LastUpdatedDateRange` and
+`StatusChangedTo` + `StatusChangedDateRange` work. For tasks, **every type filter and the status-change filter are
+ignored** (each returned all 10,610 tasks), while `DateCreatedRange` and `LastUpdatedDateRange` work. This is why the
+first sync never finished. Changes:
+- Task searches are now date-only (created / last updated per day, all types). Install tasks are picked out of the
+  rows by `Type.Id`, since every row carries `Type` and `Status`.
+- **Install done date** = the first day the task is seen Done in a last-updated search (`DoneDateSource = LAST_UPDATED`).
+  A completion date on the task detail, if Striven has one, replaces it (`COMPLETED_FIELD`). The first sync logs one
+  task detail's fields so that field can be confirmed.
+- Last-updated searches have their own guard (3,000 per day) because bulk edits can spike them.
+
 ## v2 — 2026-12-01
 
 ### Sync reliability

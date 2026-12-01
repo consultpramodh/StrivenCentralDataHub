@@ -47,8 +47,13 @@ const BWR = {
   INVOICE_RECHECK_DAYS: 7,  // a Full order whose final invoice could not be found is retried this often
   INVOICE_REFRESH_DAYS: 7,  // how often open (not fully invoiced) orders are re-read in case invoicing didn't bump LastUpdated
   INVOICE_REFRESH_LOOKBACK: 180, // ...limited to orders approved within this many days
-  DETAIL_MAX_FAILS: 3,
-  SANITY_DAY_MAX: 400,      // a one-day search returning more than this means Striven ignored the date filter: stop, don't page      // a record whose detail fetch fails this many runs in a row is parked (NeedsDetail = 'FAILED')
+  DETAIL_MAX_FAILS: 3,      // a record whose detail fetch fails this many runs in a row is parked (NeedsDetail = 'FAILED')
+  SANITY_DAY_MAX: 400,      // a one-day "created"/"status changed" search above this means Striven ignored the filter: stop, don't page
+  SANITY_UPDATED_MAX: 3000, // same for one-day "last updated" searches, which can legitimately spike on bulk edits
+  // Filters confirmed against the live API on 2026-12-01 (bwrDiagnoseFilters):
+  //   sales orders: DateCreatedRange, LastUpdatedDateRange, StatusChangedTo + StatusChangedDateRange all work.
+  //   tasks: DateCreatedRange and LastUpdatedDateRange work; type and status-change filters are IGNORED,
+  //   so task searches are date-only and install types are picked out of the rows (each row carries Type and Status).
   STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
   INVOICE_STATUS: { NO: 167, PARTIAL: 168, FULL: 169 },
@@ -112,8 +117,8 @@ function bwrSelfTest() {
   const types = api.get('/v2/tasks/types?active=true');
   (Array.isArray(types) ? types : (types && types.Data) || []).forEach(t => log('  ' + t.Id + '  ' + t.Name));
   const ids = (PropertiesService.getScriptProperties().getProperty('BWR_INSTALL_TASK_TYPE_IDS') || '').split(',').map(Number).filter(Boolean);
-  ids.forEach(id => log('Install type ' + id + ': done in last 7 days = ' + count('/v2/tasks/search',
-    { TaskType: id, StatusChangedTo: BWR.TASK.DONE, StatusChangedDateFrom: r7.DateFrom, StatusChangedDateTo: r7.DateTo })));
+  log('Install type ids in use: ' + (ids.join(', ') || '(none yet; bwrSync detects them)'));
+  log('Tasks (all types) updated in last 7 days: ' + count('/v2/tasks/search', { LastUpdatedDateRange: r7 }));
 
   log('--- 3. Sample approved order (checks the fields the report reads) ---');
   const appr = api.searchAll('/v1/sales-orders/search', { StatusChangedTo: BWR.STATUS.APPROVED, StatusChangedDateRange: r7 });
@@ -200,6 +205,8 @@ function bwrSync() {
     api = new BwrApi_(deadline);
     store = new BwrStore_();
     const installTypes = bwrInstallTypeIds_(api);
+    const installSet = {};
+    installTypes.forEach(id => { installSet[id] = true; });
     const today = bwrToday_();
     const scanned = store.state('lastScannedDay');
     const backfilling = !store.state('backfillDone');
@@ -222,14 +229,13 @@ function bwrSync() {
         // Orders can skip Approved (Quoted -> In Progress / Completed); these give a fallback approved date.
         items.push({ tag: ['progressed', d], path: '/v1/sales-orders/search', filters: { StatusChangedTo: BWR.STATUS.IN_PROGRESS, StatusChangedDateRange: range } });
         items.push({ tag: ['progressed', d], path: '/v1/sales-orders/search', filters: { StatusChangedTo: BWR.STATUS.COMPLETED, StatusChangedDateRange: range } });
-        if (!backfilling) items.push({ tag: ['soUpdated', d], path: '/v1/sales-orders/search', filters: { LastUpdatedDateRange: range } });
-        installTypes.forEach(typeId => {
-          items.push({ tag: ['taskCreated', d], path: '/v2/tasks/search', filters: { TaskType: typeId, DateCreatedFrom: f.from, DateCreatedTo: f.to } });
-          items.push({ tag: ['taskDone', d], path: '/v2/tasks/search', filters: { TaskType: typeId, StatusChangedTo: BWR.TASK.DONE, StatusChangedDateFrom: f.from, StatusChangedDateTo: f.to } });
-          if (!backfilling) items.push({ tag: ['taskUpdated', d], path: '/v2/tasks/search', filters: { TaskType: typeId, LastUpdatedDateFrom: f.from, LastUpdatedDateTo: f.to } });
-        });
+        if (!backfilling) items.push({ tag: ['soUpdated', d], path: '/v1/sales-orders/search', filters: { LastUpdatedDateRange: range }, maxTotal: BWR.SANITY_UPDATED_MAX });
+        // Tasks: Striven ignores type/status filters, so search all task types by date and keep install types below.
+        // "Updated" runs during the backfill too: it is the only way to see when a task was marked Done.
+        items.push({ tag: ['taskCreated', d], path: '/v2/tasks/search', filters: { DateCreatedRange: range } });
+        items.push({ tag: ['taskUpdated', d], path: '/v2/tasks/search', filters: { LastUpdatedDateRange: range }, maxTotal: BWR.SANITY_UPDATED_MAX });
       });
-      items.forEach(it => { it.maxTotal = BWR.SANITY_DAY_MAX; });
+      items.forEach(it => { it.maxTotal = it.maxTotal || BWR.SANITY_DAY_MAX; });
       const results = api.searchMany(items);
       const failed = results.filter(r => r.failed);
       if (failed.length) throw new Error('Search failed for ' + failed[0].tag.join(' ') + ': ' + failed[0].error);
@@ -247,8 +253,12 @@ function bwrSync() {
           else if (kind === 'approved') store.markApproved(r.Id, d);
           else if (kind === 'progressed') store.markProgressed(r.Id, d);
           else if (kind === 'soUpdated') store.touchOrder(r.Id, {});
-          else if (kind === 'taskDone') store.touchTask(r.Id, { DoneDate: d });
-          else store.touchTask(r.Id, {});
+          else if (kind === 'taskCreated' || kind === 'taskUpdated') {
+            if (!installSet[Number(r.Type && r.Type.Id)]) return; // not an install task
+            const isDone = Number(r.Status && r.Status.Id) === BWR.TASK.DONE;
+            if (isDone && kind === 'taskUpdated') store.markTaskDone(r.Id, bwrDay_(r.LastUpdatedDate) || d);
+            else store.touchTask(r.Id, {});
+          }
         });
       });
       day = bwrAddDays_(chunk[chunk.length - 1], 1);
@@ -282,7 +292,12 @@ function bwrSync() {
     while (t < taskIds.length && Date.now() - started < BWR.MAX_RUN_MS * 0.9) {
       const ids = taskIds.slice(t, t + BWR.BATCH * 5);
       api.many(ids.map(id => ({ method: 'get', path: '/v2/tasks/' + id }))).forEach((d, k) => {
-        if (d && d.__failed) { store.detailFailed('task', ids[k], d); detailFails++; } else store.applyTaskDetail(d);
+        if (d && d.__failed) { store.detailFailed('task', ids[k], d); detailFails++; return; }
+        if (!store.state('taskDetailFieldsLogged') && d) { // one-time: shows which fields a task detail has (completion date, custom fields)
+          Logger.log('Task detail fields (' + ids[k] + '): ' + JSON.stringify(d).slice(0, 1500));
+          store.setState('taskDetailFieldsLogged', bwrToday_());
+        }
+        store.applyTaskDetail(d);
       });
       t += ids.length;
     }
@@ -597,6 +612,18 @@ BwrStore_.prototype.touchTask = function (id, fields) {
   t.NeedsDetail = 'Y';
 };
 
+/**
+ * Records the day an install task was seen Done in a "last updated" search. Keeps the FIRST such day, so later edits to a
+ * finished task don't move its done date. A completion date from the task detail (applyTaskDetail) replaces it.
+ */
+BwrStore_.prototype.markTaskDone = function (id, day) {
+  const key = String(id);
+  if (!this.tasks[key]) this.tasks[key] = { TaskId: key };
+  const t = this.tasks[key];
+  if (!t.DoneDate || t.DoneDateSource === 'FALLBACK') { t.DoneDate = day; t.DoneDateSource = 'LAST_UPDATED'; }
+  t.NeedsDetail = 'Y';
+};
+
 BwrStore_.prototype.ordersNeedingDetail = function () {
   return Object.keys(this.orders).filter(k => this.orders[k].NeedsDetail === 'Y');
 };
@@ -639,13 +666,16 @@ BwrStore_.prototype.applyTaskDetail = function (d) {
   t.StatusId = d.Status ? Number(d.Status.Id) : '';
   t.Status = bwrName_(d.Status);
   t.StartDate = d.StartDateTime ? bwrDay_(d.StartDateTime) : (d.DueDateTime ? bwrDay_(d.DueDateTime) : '');
-  if (t.StatusId !== BWR.TASK.DONE) { t.DoneDate = ''; t.DoneDateSource = ''; } // re-opened task
-  else if (t.DoneDate && !t.DoneDateSource) t.DoneDateSource = 'STATUS_CHANGE';
-  else if (!t.DoneDate) {
-    // Done, but its "changed to Done" day wasn't seen (e.g. marked done before the scan window).
-    // Fall back to whatever completion/last-updated date the task detail carries.
-    const fb = bwrDay_(d.DateCompleted || d.CompletedDate || d.CompletedDateTime || d.DoneDate || d.LastUpdatedDate || d.LastUpdated || '');
-    if (fb) { t.DoneDate = fb; t.DoneDateSource = 'FALLBACK'; }
+  if (t.StatusId !== BWR.TASK.DONE) { t.DoneDate = ''; t.DoneDateSource = ''; } // open / re-opened task
+  else {
+    // Best: a real completion date on the task detail (field name not confirmed yet; the first sync logs the fields).
+    const completed = bwrDay_(d.DateCompleted || d.CompletedDate || d.CompletedDateTime || d.CompletedOn || d.DoneDate || d.MarkedDoneDate || '');
+    if (completed) { t.DoneDate = completed; t.DoneDateSource = 'COMPLETED_FIELD'; }
+    else if (!t.DoneDate) {
+      // Done before the scan window (never seen in a "last updated" search): use the task's last-updated date.
+      const fb = bwrDay_(d.LastUpdatedDate || d.LastUpdated || '');
+      if (fb) { t.DoneDate = fb; t.DoneDateSource = 'FALLBACK'; }
+    }
   }
   const fields = [].concat(d.MarkDoneCustomFields || [], d.InfoCustomFields || []);
   const f = fields.filter(x => BWR.INSTALL_FIELD.test(x.Name || (x.Field && x.Field.Name) || ''))[0];
