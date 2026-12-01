@@ -6,7 +6,47 @@ Each version is a complete, self-contained file: paste **one** of them into the 
 | Version | File | Status |
 |---|---|---|
 | v1 | [`v1/BiWeeklySalesFunnel.js`](v1/BiWeeklySalesFunnel.js) | Original draft (2026-12-01), kept unchanged for reference |
-| v2 | [`v2/BiWeeklySalesFunnel.js`](v2/BiWeeklySalesFunnel.js) | Current — review fixes below |
+| v2 | [`v2/BiWeeklySalesFunnel.js`](v2/BiWeeklySalesFunnel.js) | Review fixes below |
+| v3 | [`v3/BiWeeklySalesFunnel.js`](v3/BiWeeklySalesFunnel.js) | Current — v2 plus the dashboard |
+
+## Deployment note (all versions): Hub manifest scopes
+
+The Hub's `PATCH_SOURCE/appsscript.json` sets `oauthScopes` explicitly and currently lists only
+`spreadsheets`, `script.external_request` and `script.projects.readonly`. With an explicit list, Apps Script does **not**
+add scopes automatically, so these calls will fail with a permission error until the scopes are added:
+
+| Call | Needs scope |
+|---|---|
+| `MailApp.sendEmail` (report email) | `https://www.googleapis.com/auth/script.send_mail` |
+| `ScriptApp.newTrigger` / `getProjectTriggers` (`bwrSetup`) | `https://www.googleapis.com/auth/script.scriptapp` |
+| `Session.getActiveUser().getEmail()` (`bwrPreviewReport`) | `https://www.googleapis.com/auth/userinfo.email` |
+
+The sync and the dashboard need only the existing scopes. The manifest is not changed here because the Hub is deployed
+by the repository's workflows; add the scopes there when this script goes live.
+
+## v3 — 2026-12-01: dashboard
+
+New **`BWR_DASHBOARD`** tab in the Hub sheet, rebuilt by the script (no web-app deployment, no new scopes):
+
+1. **This period vs last**: the four KPIs (quotes, approved, installs, fully invoiced) with $ and % change, coloured.
+2. **Trend**: the last 13 two-week periods (about 6 months, the backfill depth), with an *Orders per period* column
+   chart and a *Dollars per period* line chart. Periods before the first synced day are left out rather than shown as zero.
+3. **This period by sales rep / by store**.
+4. **Funnel** (90-day customer cohort) with a bar chart, **funnel by sales rep** and **by order type**, with the
+   quote → approved rate coloured green ≥ 45%, yellow ≥ 30%, red below (reps/types with fewer than 5 quotes uncoloured).
+5. **Timing vs targets** (red when more than 30% of orders are over target) and **median days by store**.
+6. **Exceptions**: a summary, then *every* order to chase (the email shows the top 10), with a note column
+   (`No install task`, `Install task not scheduled`, or the install result).
+
+When it refreshes
+- After every `bwrSync()` once the backfill is done (a dashboard error is logged but never fails the sync).
+- Whenever the report is sent or previewed. The email button now opens the dashboard (falls back to `BWR_REPORT`).
+- By hand: run `bwrRefreshDashboard()`.
+
+It always shows the **last completed** two-week period, so it matches the most recent email.
+The report model (`bwrBuildModel_`) is unchanged from v2; v3 only adds `bwrLoadModelInputs_`, `bwrLastPeriodEnd_` and the dashboard code.
+
+Upgrading from v2: replace the script file, then run `bwrRefreshDashboard()` once.
 
 ## v2 — 2026-12-01
 
