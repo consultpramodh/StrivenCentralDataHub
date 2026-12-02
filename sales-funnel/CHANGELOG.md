@@ -84,6 +84,12 @@ The second live run scanned 20 days in 5 minutes: 165 calls in 303 s, mostly wai
 - After the backfill, the log says `DETAILS PENDING - run again` until every order and task detail is loaded.
 - Tested against a mock Striven limited to 60 requests/minute: full 6-month backfill in 3 runs.
 
+### State dates (2026-12-02)
+Every run after the first failed with `RangeError: Invalid time value`. Sheets had turned the `lastScannedDay` text
+(`2026-06-23`) in `BWR_STATE` into a date, and the script read it back as `Tue Jun 23 2026 …`. The state is now
+written as plain text, and dates already stored that way are read back as `yyyy-MM-dd`, so the existing `BWR_STATE`
+needs no clean-up. Date checks no longer use `instanceof Date`.
+
 ## v2 — 2026-12-01
 
 ### Sync reliability

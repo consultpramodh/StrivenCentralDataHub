@@ -622,7 +622,7 @@ function BwrStore_() {
   this.kv = {};
   const sh = this.ss.getSheetByName(BWR.SHEETS.state);
   if (sh && sh.getLastRow() > 1) {
-    sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) this.kv[r[0]] = String(r[1]); });
+    sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) this.kv[r[0]] = bwrStateValue_(r[1]); });
   }
 }
 
@@ -786,7 +786,11 @@ BwrStore_.prototype.save = function () {
   const sh = this.ss.getSheetByName(BWR.SHEETS.state);
   const rows = Object.keys(this.kv).map(k => [k, this.kv[k]]);
   sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), 2).clearContent();
-  if (rows.length) sh.getRange(2, 1, rows.length, 2).setValues(rows);
+  if (rows.length) {
+    const rng = sh.getRange(2, 1, rows.length, 2);
+    rng.setNumberFormat('@'); // plain text: stops Sheets turning "2026-06-23" into a date
+    rng.setValues(rows);
+  }
 };
 
 /**
@@ -974,7 +978,7 @@ function bwrLoadModelInputs_(ss) {
   const tasks = Object.values(bwrReadTable_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS, 'TaskId'));
   const kv = {};
   const st = ss.getSheetByName(BWR.SHEETS.state);
-  if (st && st.getLastRow() > 1) st.getRange(2, 1, st.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) kv[r[0]] = String(r[1]); });
+  if (st && st.getLastRow() > 1) st.getRange(2, 1, st.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) kv[r[0]] = bwrStateValue_(r[1]); });
   return { orders, tasks, opts: {
     scanStart: kv.scanStart || '',
     installOrderTypes: (PropertiesService.getScriptProperties().getProperty('BWR_INSTALL_ORDER_TYPES') || '').split(','),
@@ -1372,6 +1376,11 @@ function bwrPascal_(v) {
   return v;
 }
 
+/** A BWR_STATE value as text. Sheets may have stored a day as a Date (older saves without text format): turn it back into yyyy-MM-dd. */
+function bwrStateValue_(v) { return bwrIsDate_(v) ? bwrDay_(v) : String(v); }
+/** True for any Date object (works even when the Date came from another script realm). */
+function bwrIsDate_(v) { return Object.prototype.toString.call(v) === '[object Date]'; }
+
 function bwrName_(x) { return x && typeof x === 'object' ? String(x.Name || '') : (x ? String(x) : ''); }
 function bwrToday_() { return Utilities.formatDate(new Date(), BWR.TZ, 'yyyy-MM-dd'); }
 function bwrNowStamp_() { return Utilities.formatDate(new Date(), BWR.TZ, 'yyyy-MM-dd HH:mm'); }
@@ -1379,7 +1388,7 @@ function bwrNowStamp_() { return Utilities.formatDate(new Date(), BWR.TZ, 'yyyy-
 /** Striven dates come back in company time, e.g. "2026-11-02T10:31:00" or "11/02/2026 10:31 AM". */
 function bwrDay_(s) {
   if (!s) return '';
-  if (s instanceof Date) return Utilities.formatDate(s, BWR.TZ, 'yyyy-MM-dd');
+  if (bwrIsDate_(s)) return Utilities.formatDate(s, BWR.TZ, 'yyyy-MM-dd');
   const str = String(s);
   let m = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (m) return m[1] + '-' + m[2] + '-' + m[3];
@@ -1427,7 +1436,7 @@ function bwrReadTable_(ss, name, cols, keyCol) {
   const vals = sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).getValues();
   vals.forEach(r => {
     const o = {};
-    cols.forEach((c, i) => { o[c] = r[i] instanceof Date ? bwrDay_(r[i]) : r[i]; });
+    cols.forEach((c, i) => { o[c] = bwrIsDate_(r[i]) ? bwrDay_(r[i]) : r[i]; });
     if (o[keyCol] !== '' && o[keyCol] !== null) { o[keyCol] = String(o[keyCol]); out[o[keyCol]] = o; }
   });
   return out;
