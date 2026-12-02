@@ -90,6 +90,11 @@ Every run after the first failed with `RangeError: Invalid time value`. Sheets h
 written as plain text, and dates already stored that way are read back as `yyyy-MM-dd`, so the existing `BWR_STATE`
 needs no clean-up. Date checks no longer use `instanceof Date`.
 
+Follow-up: the live `BWR_STATE` cells had by then been re-saved as the Date's long text
+(`Tue Jun 23 2026 00:00:00 GMT-0400 (Eastern Daylight Time)`) in text format, so the first fix still failed.
+`bwrDay_` now also reads that long form (in company time), every state value goes through it, and `bwrAddDays_`
+names the bad value instead of throwing `Invalid time value`.
+
 ## v2 — 2026-12-01
 
 ### Sync reliability

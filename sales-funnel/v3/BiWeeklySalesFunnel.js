@@ -1376,8 +1376,14 @@ function bwrPascal_(v) {
   return v;
 }
 
-/** A BWR_STATE value as text. Sheets may have stored a day as a Date (older saves without text format): turn it back into yyyy-MM-dd. */
-function bwrStateValue_(v) { return bwrIsDate_(v) ? bwrDay_(v) : String(v); }
+/**
+ * A BWR_STATE value as text. Every BWR_STATE value is a day. Older saves left them as a Sheets Date, or as the Date's
+ * long text ("Tue Jun 23 2026 00:00:00 GMT-0400 (Eastern Daylight Time)"); both are turned back into yyyy-MM-dd.
+ */
+function bwrStateValue_(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  return bwrDay_(v) || String(v);
+}
 /** True for any Date object (works even when the Date came from another script realm). */
 function bwrIsDate_(v) { return Object.prototype.toString.call(v) === '[object Date]'; }
 
@@ -1394,10 +1400,16 @@ function bwrDay_(s) {
   if (m) return m[1] + '-' + m[2] + '-' + m[3];
   m = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
   if (m) return m[3] + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2);
+  // Long Date text, e.g. "Tue Jun 23 2026 00:00:00 GMT-0400 (Eastern Daylight Time)": read it in company time.
+  if (/[A-Za-z]{3} \d{1,2} \d{4}/.test(str)) {
+    const ms = Date.parse(str.replace(/\s*\(.*\)\s*$/, ''));
+    if (isFinite(ms)) return Utilities.formatDate(new Date(ms), BWR.TZ, 'yyyy-MM-dd');
+  }
   return '';
 }
 
 function bwrAddDays_(day, n) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day))) throw new Error('bwrAddDays_: expected a yyyy-MM-dd day, got "' + day + '"');
   const d = new Date(Date.UTC(+day.slice(0, 4), +day.slice(5, 7) - 1, +day.slice(8, 10)) + n * 864e5);
   return d.toISOString().slice(0, 10);
 }
