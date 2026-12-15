@@ -66,6 +66,14 @@
  *
  * Version 8.5.2 (2026-12-08) — Striven links built in (classicfireplace.striven.com); no Script Properties needed.
  *
+ * Version 8.6 (2026-12-15) — Sales and Service told apart by SO Type: a "Service Work Order" is Service whoever wrote it,
+ * every other type is Sales (an order with no type still falls back to its rep's store). Whole company splits jobs,
+ * average job, approved sales and invoices into Sales / Service / Online, in the figures and as stacked columns in the
+ * six-month chart; approved sales by store shows Service and Online as rows of their own. New section "Orders created
+ * by type": every SO written, by type, six months stacked, then these two weeks against the two before and the normal.
+ * Sales-type orders written by the Service team show as the store "Service team sales". The range label in the
+ * six-month chart no longer hides behind the bars.
+ *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
 
@@ -74,7 +82,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '8.5.2 · 2026-12-08';
+const BWR_VERSION = '8.6.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -110,7 +118,10 @@ const BWR = {
   OLD_TAB_PREFIX: 'BWR_DASH · ',
   ONLINE_NAME: /online\s*order\s*#/i, // sales orders named "Online Order #1234" are web orders
   ONLINE_STORE: 'Shopify',
-  SERVICE_STORES: ['Service'],         // reps in these stores are the Service team
+  SERVICE_TYPES: ['Service Work Order'], // SO types that are Service work, whoever wrote them; every other type is Sales
+  SERVICE_STORES: ['Service'],         // reps in these stores are the Service team (used when an order has no type)
+  SERVICE_TEAM_SALES: 'Service team sales', // store shown for Sales-type orders written by the Service team
+  NO_TYPE: 'No type',
   // Which store each sales rep works at. Script Property BWR_REP_STORES, if set, replaces this list.
   REP_STORES: 'Adam Stokes = Ajax; ' +
     'Spencer Bambek = Newmarket; Doug Crann = Newmarket; ' +
@@ -215,6 +226,9 @@ function bwrCheckStores() {
   });
   Logger.log('Orders created ' + bwrNice_(cur.from) + ' – ' + bwrNice_(cur.to) + ' by store: ' + JSON.stringify(byStore));
   Logger.log('Sales reps with no store (all orders): ' + (Object.keys(noStore).length ? JSON.stringify(noStore) : 'none'));
+  const bySeg = {};
+  rows.forEach(o => { const k = o.Segment + ' / ' + o.Type; bySeg[k] = (bySeg[k] || 0) + 1; });
+  Logger.log('All orders by Sales / Service / Online and SO type: ' + JSON.stringify(bySeg));
 }
 
 /** Last day of the most recent completed 14-day period (a Sunday on or before yesterday). */
@@ -315,8 +329,9 @@ function bwrPrepareRows_(orders, tasks, opts) {
   opts = opts || {};
   const installTypes = (opts.installOrderTypes || []).map(s => String(s).trim().toLowerCase()).filter(Boolean);
   const repStores = opts.repStores || {};
-  const serviceStores = {};
+  const serviceStores = {}, serviceTypes = {};
   BWR.SERVICE_STORES.forEach(n => { serviceStores[String(n).toLowerCase()] = true; });
+  BWR.SERVICE_TYPES.forEach(n => { serviceTypes[String(n).trim().toLowerCase()] = true; });
   const closed = [BWR.STATUS.CANCELED, BWR.STATUS.DECLINED, BWR.STATUS.LOST];
   const openQuote = [BWR.STATUS.QUOTED, BWR.STATUS.PENDING];
   const bySo = {};
@@ -331,14 +346,20 @@ function bwrPrepareRows_(orders, tasks, opts) {
       const open = ts.filter(t => [BWR.TASK.OPEN, BWR.TASK.ON_HOLD].indexOf(Number(t.StatusId)) >= 0);
       const rep = String(o.Rep || '').trim() || 'Unassigned';
       const online = BWR.ONLINE_NAME.test(String(o.Name || ''));
-      const store = online ? BWR.ONLINE_STORE : (o.StoreSource === 'REPORT' && o.Store) || repStores[rep.toLowerCase()] || 'Unassigned';
+      const type = String(o.Type || '').trim();
+      let store = online ? BWR.ONLINE_STORE : (o.StoreSource === 'REPORT' && o.Store) || repStores[rep.toLowerCase()] || 'Unassigned';
+      // Sales or Service: the SO type decides; an order with no type falls back to its rep's store.
+      const serviceStore = !!serviceStores[String(store).toLowerCase()];
+      const segment = online ? 'online' : type ? (serviceTypes[type.toLowerCase()] ? 'service' : 'sales') : (serviceStore ? 'service' : 'sales');
+      if (segment === 'sales' && serviceStore) store = BWR.SERVICE_TEAM_SALES;
       const statusId = Number(o.StatusId);
       // A v3 fallback approved date is only trusted for orders created inside the data window.
       const oldFallback = o.ApprovedSource === 'FALLBACK' && opts.scanStart && o.DateCreated < opts.scanStart;
       return {
         SOId: String(o.SOId), Number: String(o.Number), Customer: String(o.Customer || ''), CustomerId: String(o.CustomerId || ''),
-        Rep: rep, Store: store, Total: Number(o.Total || 0),
-        Segment: online ? 'online' : serviceStores[String(store).toLowerCase()] ? 'service' : 'sales',
+        Rep: rep, Store: store, Total: Number(o.Total || 0), Type: type || BWR.NO_TYPE,
+        Segment: segment,
+        Unit: segment === 'service' ? 'Service' : store, // store for Sales, "Service" or the online store otherwise
         DateCreated: o.DateCreated,
         ApprovedDate: oldFallback ? '' : (o.ApprovedDate || ''),
         ApprovedSource: o.ApprovedSource || '',
@@ -504,7 +525,7 @@ function bwrViews_(all) {
   sales.forEach(o => { stores[o.Store] = true; });
   const views = [
     { name: 'Whole company', kind: 'whole', rows: all, quoteRows: sales, wide: true,
-      breakdown: { title: 'by store', key: 'Store', rows: all } },
+      breakdown: { title: 'by store', key: 'Unit', rows: all } },
     { name: 'All showrooms', kind: 'sales', rows: sales, quoteRows: sales, wide: true,
       breakdown: { title: 'by store', key: 'Store', rows: sales } },
   ];
@@ -575,12 +596,33 @@ function bwrBuildView_(v, ctx) {
   };
   const kpis = { whole: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'], sales: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'],
     service: ['quotes', 'jobs', 'avg', 'approved', 'invoiced'], online: ['quotes', 'sales', 'avgOrder', 'invoiced'] }[v.kind];
+  // Whole company: jobs, average job, approved sales and invoices split into Sales / Service / Online.
+  const segs = v.kind !== 'whole' ? [] : [['Sales', 'sales'], ['Service', 'service'], ['Online', 'online']].map(([name, seg]) => {
+    const rows = v.rows.filter(o => o.Segment === seg);
+    return rows.length ? { name: name, seg: seg, st: ctx.periods.map(p => ({ m: bwrActivity_(rows, p) })) } : null;
+  }).filter(Boolean);
+  const SPLIT = { jobs: true, avg: true, approved: true, invoiced: true }, ADDS_UP = { jobs: true, approved: true, invoiced: true };
   const figures = kpis.map(k => {
     const d = K[k], series = (d.series || st.map(d.val)).map(x => ok(x) ? x : null), nr = bwrNormal_(series, L, d.f);
+    const split = segs.length && SPLIT[k] ? segs.map(s => {
+      const ser = s.st.map(d.val).map(x => ok(x) ? x : null);
+      return { name: s.name, seg: s.seg, value: ser[L], prev: ser[L - 1], series: ser };
+    }) : null;
     return { key: k, label: d.label, f: d.f, value: series[L], prev: series[L - 1],
       lastYear: !d.series && ly && ok(d.val(ly)) ? d.val(ly) : null, series: series,
-      lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(series[L], nr) };
+      lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(series[L], nr),
+      split: split, stack: !!(split && ADDS_UP[k]) };
   });
+
+  // ---- Orders created by type: every SO written in the view, by its type (quotes, service and online orders alike)
+  const typeRows = {};
+  v.rows.forEach(o => { (typeRows[o.Type] = typeRows[o.Type] || []).push(o); });
+  const byType = Object.keys(typeRows).map(t => {
+    const rs = typeRows[t], cs = bwrCountsByPeriod_(rs, ctx.periods), nr = bwrNormal_(cs, L, 'n');
+    const a = bwrActivity_(rs, cur), p = bwrActivity_(rs, prev);
+    return { type: t, n: cs[L], prev: cs[L - 1], usd: a.created.usd, usdPrev: p.created.usd, series: cs,
+      total: cs.reduce((x, y) => x + y, 0), lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
+  }).filter(x => x.total > 0).sort((x, y) => (y.total - x.total) || x.type.localeCompare(y.type));
 
   // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
   const qs = st.map(s => s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
@@ -609,7 +651,7 @@ function bwrBuildView_(v, ctx) {
     const rows = Object.keys(keys).map(k => {
       const rs = keys[k], a = bwrActivity_(rs, cur), p = bwrActivity_(rs, prev);
       const cs = bwrCountsByPeriod_(rs, ctx.periods), nr = bwrNormal_(cs, L, 'n');
-      return { name: k, cur: a.approved.usd, prev: p.approved.usd, quotes: a.created.n, quotesPrev: p.created.n,
+      return { name: k, what: rs[0].Segment === 'sales' ? 'quote' : 'order', cur: a.approved.usd, prev: p.approved.usd, quotes: a.created.n, quotesPrev: p.created.n,
         lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
     }).filter(x => x.quotes + x.quotesPrev + x.cur + x.prev > 0).sort((x, y) => (y.cur - x.cur) || (y.quotes - x.quotes));
     breakdown = { by: b.title, rows: rows.slice(0, BWR.MAX_BREAKDOWN) };
@@ -692,13 +734,18 @@ function bwrBuildView_(v, ctx) {
   if (!c) text += ' ' + subj + ' came to ' + usd(a) + '.';
   else if (Math.round(a) === Math.round(c)) text += ' ' + subj + ' held at ' + usd(a) + '.';
   else text += ' ' + subj + still + (a > c ? 'rose ' : 'fell ') + Math.round(100 * Math.abs(a - c) / c) + '%, to ' + usd(a) + '.';
+  const apSplit = (figures.filter(f => f.key === 'approved')[0] || {}).split;
+  if (apSplit && a) {
+    const parts = apSplit.filter(s => s.value).map(s => usd(s.value) + ' ' + s.name.toLowerCase());
+    if (parts.length > 1) text += ' That is ' + parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] + '.';
+  }
 
   return {
     name: v.name, kind: v.kind,
     headline: { title: title, text: text, slow: qDir },
-    figNote: v.kind === 'whole' ? 'Quotes and "said yes" count the showrooms only, because service and online orders do not start as quotes. ' +
-      'Jobs, sales and invoices count everything.' : '',
-    figures: figures, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, steps: steps, chase: chase,
+    figNote: v.kind === 'whole' ? 'Quotes and "said yes" count Sales only, because service and online orders do not start as quotes. ' +
+      'Jobs, sales and invoices count everything, split into Sales, Service (Service Work Orders) and Online.' : '',
+    figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, steps: steps, chase: chase,
     aging: aging, pipeline: pipeline,
   };
 }
@@ -960,11 +1007,24 @@ function bwrRenderEmail_(m, when, url) {
       return '<td width="33%" valign="top" style="padding:18px 16px 4px 0;border-top:1px solid #3A474E">' +
         '<div style="font-size:13px;color:#A9B8BF">' + esc(f.label) + '</div>' +
         '<div style="font-size:30px;font-weight:bold;color:#fff;margin:6px 0 4px">' + fmt(f.value, f.f) + '</div>' +
+        (f.split ? '<div style="font-size:12px;color:#A9B8BF;margin:0 0 4px">' +
+          f.split.filter(s => s.value || s.prev).map(s => esc(s.name) + ' <b style="color:#E7EDF0">' + fmt(s.value, f.f) + '</b>').join(' &middot; ') + '</div>' : '') +
         '<div style="font-size:13px"><b style="color:' + col + '">' + chg + '</b></div>' +
         '<div style="font-size:12px;color:#8FA0A8;margin-top:6px">' + flag + (f.lo !== null ? 'Normally ' + rng(f.lo, f.hi, f.f) + '.' : '') + '</div></td>';
     }).join('') + '</tr>';
   }
   h += '</table></td></tr>';
+  // Orders created by type
+  if (m.byType && m.byType.length) {
+    const tot = m.byType.reduce((s, t) => s + t.n, 0), totPrev = m.byType.reduce((s, t) => s + t.prev, 0);
+    h += '<tr><td style="background:#F5F7F6;padding:26px 32px 4px"><div style="font-size:20px;font-weight:bold">Orders created by type</div>' +
+      '<div style="font-size:14px;color:#4F5D64;margin:4px 0 10px">' + tot + ' orders written, against ' + totPrev + ' the two weeks before.</div>' +
+      '<table role="presentation" cellspacing="0" cellpadding="0" width="100%" style="border-collapse:collapse;font-size:14px">' +
+      m.byType.filter(t => t.n || t.prev).map(t => '<tr><td style="padding:7px 10px 7px 0;border-top:1px solid #DDE3E2">' + esc(t.type) + '</td>' +
+        '<td align="right" style="padding:7px 10px 7px 0;border-top:1px solid #DDE3E2;font-weight:bold">' + t.n + '</td>' +
+        '<td align="right" style="padding:7px 0;border-top:1px solid #DDE3E2;color:#75838A;font-size:13px">' + t.prev + ' before' +
+        (t.lo !== null ? ', normally ' + t.lo + '–' + t.hi : '') + '</td></tr>').join('') + '</table></td></tr>';
+  }
   // Orders to chase
   h += '<tr><td style="background:#F5F7F6;padding:26px 32px">' +
     '<div style="font-size:20px;font-weight:bold">Orders to chase</div>' +
@@ -1578,6 +1638,18 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .rail .say { margin: 0 0 12px; color: var(--ink); font-size: 16px; line-height: 1.5; max-width: 36ch; }
   .rail .how { margin: 0; color: var(--ink-3); font-size: 13.5px; max-width: 36ch; }
   .fig .unit { font-size: 12.5px; color: #A9B8BF; margin: -2px 0 6px; }
+  .fig .split { display: grid; gap: 2px; font-size: 12.5px; color: #A9B8BF; margin: 0 0 8px; font-feature-settings: var(--mono-num); }
+  .fig .split span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fig .split b { color: #E7EDF0; font-weight: 600; }
+  .fig .split i, .tkey i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+
+  /* orders created by type */
+  .types table { margin-top: 22px; }
+  .types td .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 9px; vertical-align: -1px; }
+  .types td.chg.up { color: var(--good); } .types td.chg.down { color: var(--bad); }
+  .types td .sub.low { color: var(--bad); font-weight: 600; } .types td .sub.high { color: var(--good); font-weight: 600; }
+  .types tr.tot td { font-weight: 650; border-bottom: 0; }
+  .types th.chg, .types td.chg { padding-left: 28px; }
   .fig .norm .flag { margin: 0 6px 6px 0; }
   .figs.n5 { grid-template-columns: repeat(5, 1fr); }
   .brk { grid-template-columns: 150px 1fr 190px; }
@@ -1749,8 +1821,15 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     <div class="rail"><h2>The last 6 months</h2>
       <p class="say" id="trend-say"></p>
       <p class="how">One column per two weeks. Pick a measure above the chart.</p>
-      <div class="key"><span><i style="background:var(--bar)"></i>These two weeks</span><span><i style="background:var(--steel)"></i>Earlier two-week periods</span><span><i style="background:#DCD3BE"></i>Normal range for now</span></div></div>
+      <div class="key" id="trend-key"></div></div>
     <div><div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div></div>
+  </section>
+  <section class="sec" id="s-types">
+    <div class="rail"><h2>Orders created by type</h2>
+      <p class="say" id="types-say"></p>
+      <p class="how">Every sales order written in Striven, by its SO type: quotes, service work orders and online orders alike. One column per two weeks; the table compares these two weeks with the two before.</p>
+      <div class="key" id="types-key"></div></div>
+    <div class="plot tc types" id="types"></div>
   </section>
   <section class="sec" id="s-bridge">
     <div class="rail"><h2>What changed approved sales</h2>
@@ -1794,7 +1873,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
         <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means quotes fell below it.</li>
         <li>Installs done counts install tasks marked Done and "Completely Done", dated by the day on site. Fully invoiced means invoices reached the order total.</li>
         <li>Quote options: quotes for one customer written within 14 days of each other count as options for one job. Once one is approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes in Work in hand and to Quote with no answer.</li>
-        <li>Showrooms are all stores except Service and online orders. Orders to chase are worked out every night.</li>
+        <li>Sales or Service is decided by the SO type: a Service Work Order is Service, whoever wrote it; every other type is Sales. An order with no type falls back to its sales rep's store. Online orders are the ones named "Online Order #".</li>
+        <li>Showrooms (Sales) are all stores; Sales-type orders written by the Service team show as "Service team sales". Orders to chase are worked out every night.</li>
       </ul>
     </details>
     <p id="stamp"></p>
@@ -1841,6 +1921,17 @@ var SNAP = __SNAPSHOT_JSON__;
     return { d: Math.sign(p), t: p ? Math.min(Math.abs(p), 999) + '%' : 'no change' };
   }
   function arrow(d) { return d > 0 ? '▲ ' : d < 0 ? '▼ ' : ''; }
+  // Colours that mean the same thing in every view
+  var SEG_COL = { sales: '#2E3E47', service: '#4F7FA6', online: '#8BAE98' };
+  var TYPE_COL = { 'Fireplace': '#2E3E47', 'BBQ': '#C0703A', 'Service Work Order': '#4F7FA6', 'Supply Only': '#8BAE98',
+    'Special Orders': '#9B7BB0', 'No type': '#B9C3C2' };
+  var MORE_COL = ['#6E5A3A', '#5E8C8C', '#A35D6A', '#7C8F3E'];
+  function typeCol(t, i) { return TYPE_COL[t] || MORE_COL[i % MORE_COL.length]; }
+  // Earlier two-week periods: the same colour, mixed halfway with the plot background (solid, so nothing shows through).
+  function pale(hex) {
+    var a = parseInt(hex.slice(1), 16), b = 0xF5F7F6, m = function (sh) { return Math.round((((a >> sh) & 255) + ((b >> sh) & 255)) / 2); };
+    return 'rgb(' + m(16) + ',' + m(8) + ',' + m(0) + ')';
+  }
 
   // ---- Plain-English pieces used by every section
   var BEFORE = 'the two weeks before';
@@ -1899,6 +1990,10 @@ var SNAP = __SNAPSHOT_JSON__;
       if (f.lastYear != null) norm += '. A year ago: ' + fmt(f.lastYear, f.f);
       return '<div class="fig"><div class="lab"' + (f.key === 'yes' ? ' title="Of the customers quoted in the last 90 days, the share who approved a quote"' : '') + '>' + esc(f.label) + '</div>' +
         '<div class="val">' + fmt(f.value, f.f) + '</div>' +
+        (f.split ? '<div class="split">' + f.split.filter(function (p) { return p.value || p.prev; }).map(function (p) {
+          return '<span title="' + esc(p.name + ': ' + fmt(p.value, f.f) + ', ' + fmt(p.prev, f.f) + ' ' + BEFORE) + '"><i style="background:' + SEG_COL[p.seg] + '"></i>' +
+            esc(p.name) + ' <b>' + fmt(p.value, f.f) + '</b></span>';
+        }).join('') + '</div>' : '') +
         '<div class="chg"><b class="' + cls + '">' + (c ? arrow(c.d) + esc(c.t) : 'Nothing to compare yet') + '</b></div>' +
         spark(f) + '<div class="norm">' + flag + esc(norm) + '</div></div>';
     }).join('');
@@ -1906,7 +2001,7 @@ var SNAP = __SNAPSHOT_JSON__;
 
   // ---- The last 6 months: one measure at a time, a column per two weeks
   var trendKey = null, trendModel = null, trendW = 0;
-  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) trend(trendModel); });
+  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
     var raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))), r = raw / mag;
@@ -1941,22 +2036,45 @@ var SNAP = __SNAPSHOT_JSON__;
       out += '<line x1="' + ml + '" x2="' + (W - mr) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="' + (v ? '#E0E5E4' : '#B9C3C2') + '"/>';
       out += '<text x="' + (ml - 10) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="12" fill="var(--ink-3)">' + fmt(v, f.f) + '</text>';
     });
+    var normLabel = '';
     if (f.lo != null) {
       out += '<rect x="' + ml + '" width="' + pw + '" y="' + Y(Math.min(f.hi, ymax)) + '" height="' + Math.max(1, Y(f.lo) - Y(Math.min(f.hi, ymax))) +
         '" fill="#B98A2E" fill-opacity=".16" data-tip="' + esc('Normal range for now: ' + range(f.lo, f.hi, f.f)) + '"/>';
-      out += '<text x="' + (W - mr - 4) + '" y="' + (Y(Math.min(f.hi, ymax)) - 6) + '" text-anchor="end" font-size="12" fill="#7A5A16">Normal ' + esc(range(f.lo, f.hi, f.f)) + '</text>';
+      // Drawn after the bars, at the left end, with a halo: tall recent bars never cover it.
+      normLabel = '<text x="' + (ml + 6) + '" y="' + (Y(Math.min(f.hi, ymax)) - 6) + '" font-size="12" font-weight="600" fill="#7A5A16"' +
+        ' stroke="var(--slab)" stroke-width="4" stroke-linejoin="round" paint-order="stroke" pointer-events="none">Normal ' + esc(range(f.lo, f.hi, f.f)) + '</text>';
     }
+    // Whole company, for measures that add up: each column stacks Sales / Service / Online.
+    var parts = f.stack ? f.split.filter(function (p) { return p.series.some(function (x) { return x; }); }) : null;
+    $('trend-key').innerHTML = parts
+      ? parts.map(function (p) { return '<span><i style="background:' + SEG_COL[p.seg] + '"></i>' + esc(p.name) + '</span>'; }).join('') +
+        '<span><i style="background:#DCD3BE"></i>Normal range for now (all together)</span><span class="sub">Earlier two-week periods are paler.</span>'
+      : '<span><i style="background:var(--bar)"></i>These two weeks</span><span><i style="background:var(--steel)"></i>Earlier two-week periods</span>' +
+        (f.lo != null ? '<span><i style="background:#DCD3BE"></i>Normal range for now</span>' : '');
     s.forEach(function (v, i) {
       var last = i === L;
       if (v != null) {
         var y = Y(v), h = Math.max(1.5, Y(0) - y);
-        out += '<rect x="' + (X(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
-        if (last) out += '<text x="' + X(i) + '" y="' + (y - 8) + '" text-anchor="end" font-size="14" font-weight="680" fill="var(--ink)">' + fmt(v, f.f) + '</text>';
+        if (parts) {
+          var base = 0;
+          parts.forEach(function (p) {
+            var pv = p.series[i] || 0;
+            if (pv <= 0) return;
+            var y0 = Y(base + pv), y1 = Y(base);
+            out += '<rect x="' + (X(i) - bw / 2) + '" y="' + y0 + '" width="' + bw + '" height="' + Math.max(1, y1 - y0) + '" fill="' + (last ? SEG_COL[p.seg] : pale(SEG_COL[p.seg])) + '"/>';
+            base += pv;
+          });
+        } else {
+          out += '<rect x="' + (X(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
+        }
+        if (last) out += '<text x="' + X(i) + '" y="' + (y - 8) + '" text-anchor="middle" font-size="14" font-weight="680" fill="var(--ink)">' + fmt(v, f.f) + '</text>';
       }
       if ((L - i) % (narrow ? 4 : 2) === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(short(SNAP.periods[i])) + '</text>';
       out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' +
-        esc((SNAP.periods[i] || '') + ': ' + fmt(v, f.f) + (last ? ' (these two weeks)' : '')) + '"/>';
+        esc((SNAP.periods[i] || '') + ': ' + fmt(v, f.f) + (last ? ' (these two weeks)' : '') +
+          (parts ? ' (' + parts.map(function (p) { return p.name + ' ' + fmt(p.series[i], f.f); }).join(', ') + ')' : '')) + '"/>';
     });
+    out += normLabel;
     out += '<text x="' + ml + '" y="' + (H - 4) + '" font-size="11.5" fill="var(--ink-3)">Dates are the first day of each two weeks</text>';
     $('trend').innerHTML = out + '</svg>';
 
@@ -1967,7 +2085,72 @@ var SNAP = __SNAPSHOT_JSON__;
     if (bi === L && ok.length > 3) say += 'The best two weeks in 6 months.';
     else if (wi === L && ok.length > 3) say += 'The lowest two weeks in 6 months.';
     else if (bi >= 0) say += 'Best in 6 months: ' + fmt(best, f.f) + ' (' + short(SNAP.periods[bi]) + ').';
+    if (f.split) {
+      var sp = f.split.filter(function (p) { return p.value; });
+      if (sp.length > 1) say += ' Of the ' + fmt(cur, f.f) + ': ' + sp.map(function (p) { return p.name + ' ' + fmt(p.value, f.f); }).join(', ') + '.';
+    }
     $('trend-say').textContent = say;
+  }
+
+  // ---- Orders created by type: stacked columns over 6 months, then a table for these two weeks
+  function types(m) {
+    var t = m.byType || [];
+    if (!t.length) { $('s-types').style.display = 'none'; return; }
+    $('s-types').style.display = '';
+    var n = SNAP.periods.length, L = n - 1, tot = [], i;
+    for (i = 0; i < n; i++) tot.push(t.reduce(function (s, x) { return s + (x.series[i] || 0); }, 0));
+    var cur = tot[L], prev = tot[L - 1];
+    var up = t.filter(function (x) { return x.dir === 1; }).map(function (x) { return x.type; });
+    var down = t.filter(function (x) { return x.dir === -1; }).map(function (x) { return x.type; });
+    var lead = t.slice().sort(function (a, b) { return b.n - a.n; })[0];
+    var say = num(cur) + (cur === 1 ? ' order was' : ' orders were') + ' created these two weeks, against ' + num(prev) + ' ' + BEFORE + '. ';
+    if (lead && lead.n) say += lead.type + ' had the most: ' + num(lead.n) + '. ';
+    if (up.length) say += 'More than normal: ' + list(up) + '. ';
+    if (down.length) say += 'Fewer than normal: ' + list(down) + '.';
+    $('types-say').textContent = say.trim();
+    $('types-key').innerHTML = t.map(function (x, k) { return '<span><i style="background:' + typeCol(x.type, k) + '"></i>' + esc(x.type) + '</span>'; }).join('') +
+      '<span class="sub">Earlier two-week periods are paler.</span>';
+
+    var tk = ticks(Math.max.apply(null, tot.concat([1]))), ymax = tk[tk.length - 1];
+    var W = Math.max(300, Math.min(900, $('types').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520,
+      H = narrow ? 220 : 260, ml = narrow ? 40 : 48, mr = 8, mt = 24, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
+    var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(40, slot * .62);
+    var X = function (k) { return ml + slot * k + slot / 2; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc('Orders created by type, last 6 months. ' + say) + '">';
+    tk.forEach(function (v) {
+      out += '<line x1="' + ml + '" x2="' + (W - mr) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="' + (v ? '#E0E5E4' : '#B9C3C2') + '"/>';
+      out += '<text x="' + (ml - 10) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="12" fill="var(--ink-3)">' + num(v) + '</text>';
+    });
+    for (i = 0; i < n; i++) {
+      var base = 0, last = i === L;
+      t.forEach(function (x, k) {
+        var v = x.series[i] || 0;
+        if (!v) return;
+        out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(base + v) + '" width="' + bw + '" height="' + Math.max(1, Y(base) - Y(base + v)) + '" fill="' + (last ? typeCol(x.type, k) : pale(typeCol(x.type, k))) + '"/>';
+        base += v;
+      });
+      if (last) out += '<text x="' + X(i) + '" y="' + (Y(tot[i]) - 8) + '" text-anchor="middle" font-size="14" font-weight="680" fill="var(--ink)">' + num(tot[i]) + '</text>';
+      if ((L - i) % (narrow ? 4 : 2) === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(short(SNAP.periods[i])) + '</text>';
+      out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' +
+        esc((SNAP.periods[i] || '') + ': ' + num(tot[i]) + ' orders (' + t.filter(function (x) { return x.series[i]; }).map(function (x) { return x.type + ' ' + num(x.series[i]); }).join(', ') + ')') + '"/>';
+    }
+    out += '</svg>';
+
+    var rows = t.map(function (x, k) {
+      if (!x.n && !x.prev) return '';
+      var c = moreLess(x.n, x.prev, 'n'), cls = !c ? '' : c.d > 0 ? 'up' : c.d < 0 ? 'down' : '';
+      var normal = x.lo == null ? '' : (x.dir < 0 ? 'Fewer than normal (' : x.dir > 0 ? 'More than normal (' : 'Normal (') + range(x.lo, x.hi, 'n') + ')';
+      return '<tr><td><span class="sw" style="background:' + typeCol(x.type, k) + '"></span>' + esc(x.type) + '</td>' +
+        '<td class="r"><b>' + num(x.n) + '</b></td><td class="r hide-s">' + num(x.prev) + '</td>' +
+        '<td class="chg ' + cls + '">' + (c ? arrow(c.d) + (c.d ? num(Math.abs(x.n - x.prev)) : 'same') : '—') +
+        '<span class="sub ' + (x.dir < 0 ? 'low' : x.dir > 0 ? 'high' : '') + '">' + esc(normal) + '</span></td>' +
+        '<td class="r hide-s">' + usd(x.usd) + '</td></tr>';
+    }).join('');
+    var dt = cur - prev;
+    rows += '<tr class="tot"><td>All types</td><td class="r">' + num(cur) + '</td><td class="r hide-s">' + num(prev) + '</td><td class="chg ' + (dt > 0 ? 'up' : dt < 0 ? 'down' : '') + '">' +
+      (dt ? arrow(Math.sign(dt)) + num(Math.abs(dt)) : 'same') + '</td><td class="r hide-s">' + usd(t.reduce(function (s, x) { return s + x.usd; }, 0)) + '</td></tr>';
+    $('types').innerHTML = out + '<table><thead><tr><th>SO type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
+      '<th class="r hide-s">Value written</th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
 
   // ---- Work in hand: money at each step, one stacked bar
@@ -2080,7 +2263,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var drops = rows.filter(function (r) { return r.prev - r.cur > 0; }).sort(function (a, b) { return (b.prev - b.cur) - (a.prev - a.cur); });
     if (rows.length > 1 && drops.length) say += 'Biggest drop: ' + drops[0].name + ', down ' + usd(drops[0].prev - drops[0].cur) + '. ';
     var low = rows.filter(function (r) { return r.dir === -1; }).map(function (r) { return r.name; });
-    if (low.length) say += 'Fewer quotes than normal: ' + list(low) + '.';
+    if (low.length) say += 'Fewer ' + (rows.some(function (r) { return r.what === 'order'; }) ? 'quotes or orders' : 'quotes') + ' than normal: ' + list(low) + '.';
     else if (rows.some(function (r) { return r.dir != null; })) say += (isStore ? 'Every store' : 'Everyone') + ' had a normal number of quotes or more.';
     if (m.others && m.others.dir != null) {
       say += ' The other showrooms were ' + ['below', 'within', 'above'][m.others.dir + 1] + ' their normal (' + num(m.others.n) + ' quotes, normally ' +
@@ -2091,7 +2274,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var qx = Math.max.apply(null, rows.map(function (r) { return Math.max(r.quotes, r.hi || 0); }).concat([1])) * 1.08;
     function dot(r) {
       var P = function (v) { return Math.max(0, Math.min(100, 100 * v / qx)); };
-      var tip = r.name + ': ' + num(r.quotes) + (r.quotes === 1 ? ' quote' : ' quotes') + (r.lo == null ? '' : ', normally ' + range(r.lo, r.hi, 'n'));
+      var w = r.what || 'quote', tip = r.name + ': ' + num(r.quotes) + ' ' + w + (r.quotes === 1 ? '' : 's') + (r.lo == null ? '' : ', normally ' + range(r.lo, r.hi, 'n'));
       return '<div class="rd" data-tip="' + esc(tip) + '"><span class="ax"></span>' +
         (r.lo == null ? '' : '<span class="band" style="left:' + P(r.lo) + '%;width:' + Math.max(1, P(r.hi) - P(r.lo)) + '%"></span>') +
         '<span class="dot ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '" style="left:' + P(r.quotes) + '%"></span></div>';
@@ -2103,7 +2286,7 @@ var SNAP = __SNAPSHOT_JSON__;
         '<div class="pair">' +
         '<div class="ln" data-tip="' + esc(r.name + ', these two weeks: ' + usd(r.cur)) + '"><i class="now" style="width:' + (100 * r.cur / mx) + '%"></i><span>' + usd(r.cur) + '</span></div>' +
         '<div class="ln" data-tip="' + esc(r.name + ', ' + BEFORE + ': ' + usd(r.prev)) + '"><i class="was" style="width:' + (100 * r.prev / mx) + '%"></i><span class="dim">' + usd(r.prev) + '</span></div></div>' +
-        '<div class="q"><span class="qn"><b>' + num(r.quotes) + '</b>' + (r.quotes === 1 ? ' quote' : ' quotes') + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
+        '<div class="q"><span class="qn"><b>' + num(r.quotes) + '</b> ' + (r.what || 'quote') + (r.quotes === 1 ? '' : 's') + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
         (r.dir < 0 ? 'Fewer than normal (' + range(r.lo, r.hi, 'n') + ')' : r.dir > 0 ? 'More than normal (' + range(r.lo, r.hi, 'n') + ')' : esc(usual)) + '</span></div></div>';
     }).join('') + '</div></div>';
   }
@@ -2177,7 +2360,7 @@ var SNAP = __SNAPSHOT_JSON__;
     $('title').innerHTML = esc(m.headline.title.replace(/\\.$/, '')) + '<span class="tone ' + tone + '" aria-hidden="true"></span>';
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
-    figures(m); trend(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    figures(m); trend(m); types(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
   }
   var sel = $('view');
   sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
