@@ -119,7 +119,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.6.1 · 2026-12-15';
+const BWR_VERSION = '9.6.2 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -2244,7 +2244,12 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .pill.behind { background: rgba(178,58,46,.12); color: var(--bad); }
   .tcard .fig2 { margin: 8px 0 2px; font-feature-settings: var(--mono-num); font-size: 13.5px; color: var(--ink-2); }
   .tcard .fig2 b { font-size: 22px; color: var(--ink); font-weight: 620; margin-right: 4px; }
-  .tcard svg { display: block; width: 100%; height: auto; margin-top: 6px; overflow: visible; }
+  .tcard .tch { min-width: 0; margin-top: 6px; }
+  .tcard svg { display: block; max-width: 100%; overflow: visible; }
+  .tcard.total { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); column-gap: 28px; align-items: start; }
+  .tcard.total .hd { grid-column: 1 / -1; }
+  .tcard.total .tch { margin-top: 0; }
+  @media (max-width: 760px) { .tcard.total { grid-template-columns: minmax(0, 1fr); } .tcard.total .tch { margin-top: 6px; } }
   .tcard svg text { font-family: inherit; font-feature-settings: var(--mono-num); }
 
   @media (min-width: 1500px) { .sec { grid-template-columns: 280px minmax(0, 1fr); gap: 40px; } .rail p, .rail .say, .rail .how { max-width: 40ch; } }
@@ -2967,24 +2972,38 @@ var SNAP = __SNAPSHOT_JSON__;
 
   // ---- Store targets: month to date against target, one small chart per store
   var STATUS_L = { ahead: 'Ahead', on: 'On target', behind: 'Behind' }, STATUS_C = { ahead: 'var(--good)', on: 'var(--bar)', behind: 'var(--bad)' };
-  function tchart(u, big) {
-    var W = big ? 760 : 320, H = big ? 170 : 120, ml = 6, mr = big ? 70 : 54, mt = 14, mb = 22, pw = W - ml - mr, ph = H - mt - mb;
+  function ordinal(n) { var t = n % 100, o = n % 10; return n + (t > 10 && t < 14 ? 'th' : o === 1 ? 'st' : o === 2 ? 'nd' : o === 3 ? 'rd' : 'th'); }
+  // Drawn at the real width of its box, so text stays the same size on any screen
+  function tchart(u, big, boxW) {
+    var W = Math.max(240, Math.round(boxW || (big ? 760 : 320))), H = big ? 190 : 130, ml = 4, mr = big ? 118 : 58, mt = 16, mb = 22, pw = W - ml - mr, ph = H - mt - mb;
     var top = Math.max(u.target, u.projected, u.mtd, 1) * 1.08;
     var X = function (d) { return ml + pw * d / u.days; }, Y = function (v) { return mt + ph - ph * v / top; };
     var col = STATUS_C[u.status];
-    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(u.name + ': ' + usd(u.mtd) + ' of ' + usd(u.target) + ', projected ' + usd(u.projected)) + '">';
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="' + esc(u.name + ': ' + usd(u.mtd) + ' of ' + usd(u.target) + ', projected ' + usd(u.projected)) + '">';
     out += '<line x1="' + ml + '" x2="' + (ml + pw) + '" y1="' + Y(0) + '" y2="' + Y(0) + '" stroke="#C2CBCA"/>';
     out += '<line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(u.days) + '" y2="' + Y(u.target) + '" stroke="var(--brass)" stroke-width="2" stroke-dasharray="5 4"/>';
-    out += '<text x="' + (X(u.days) + 6) + '" y="' + (Y(u.target) + 4) + '" font-size="11.5" fill="#7A5A16">' + usd(u.target) + '</text>';
     var d = 'M' + X(0) + ' ' + Y(0);
     u.daily.forEach(function (v, i) { d += 'L' + X(i + 1).toFixed(1) + ' ' + Y(v).toFixed(1); });
     out += '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2.5" stroke-linejoin="round"/>';
-    if (u.elapsed < u.days) {
+    // End labels: target and pace, pushed apart when they would overlap
+    var yT = Y(u.target), yP = Y(u.projected), proj = u.elapsed < u.days, gap = 14;
+    if (proj && Math.abs(yT - yP) < gap) {
+      var mid = (yT + yP) / 2, tUp = u.target >= u.projected;
+      yT = mid + (tUp ? -gap / 2 : gap / 2); yP = mid + (tUp ? gap / 2 : -gap / 2);
+    }
+    out += '<text x="' + (X(u.days) + 6) + '" y="' + (yT + 4) + '" font-size="11.5" font-weight="600" fill="#7A5A16">' + (big ? 'Target ' : '') + usd(u.target) + '</text>';
+    if (proj) {
       out += '<line x1="' + X(u.elapsed) + '" y1="' + Y(u.mtd) + '" x2="' + X(u.days) + '" y2="' + Y(u.projected) + '" stroke="var(--ink-3)" stroke-width="1.6" stroke-dasharray="2 3"/>';
-      out += '<text x="' + (X(u.days) + 6) + '" y="' + (Y(u.projected) + 4) + '" font-size="11.5" fill="var(--ink-3)">' + usd(u.projected) + '</text>';
+      out += '<text x="' + (X(u.days) + 6) + '" y="' + (yP + 4) + '" font-size="11.5" fill="var(--ink-3)">' + (big ? 'On pace ' : '') + usd(u.projected) + '</text>';
     }
     out += '<circle cx="' + X(u.elapsed) + '" cy="' + Y(u.mtd) + '" r="4" fill="' + col + '" stroke="var(--slab)" stroke-width="2"/>';
-    out += '<text x="' + ml + '" y="' + (H - 4) + '" font-size="11" fill="var(--ink-3)">1st</text><text x="' + X(u.days) + '" y="' + (H - 4) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + u.days + 'th</text>';
+    if (big && proj) {
+      var lx = X(u.elapsed), right = lx < ml + pw * .8;
+      out += '<text x="' + (lx + (right ? 0 : -8)) + '" y="' + Math.max(12, Y(u.mtd) - 10) + '" text-anchor="' + (right ? 'middle' : 'end') + '" font-size="11.5" font-weight="600" fill="' + col + '">Today ' + usd(u.mtd) + '</text>';
+    }
+    out += '<text x="' + ml + '" y="' + (H - 4) + '" font-size="11" fill="var(--ink-3)">1st</text>';
+    if (proj && u.elapsed > u.days * .12 && u.elapsed < u.days * .88) out += '<text x="' + X(u.elapsed) + '" y="' + (H - 4) + '" text-anchor="middle" font-size="11" fill="var(--ink-3)">' + ordinal(u.elapsed) + '</text>';
+    out += '<text x="' + X(u.days) + '" y="' + (H - 4) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + ordinal(u.days) + '</text>';
     u.daily.forEach(function (v, i) {
       out += '<rect x="' + (X(i + .5)) + '" y="' + mt + '" width="' + (pw / u.days) + '" height="' + ph + '" fill="transparent" data-tip="' +
         esc(u.name + ', to day ' + (i + 1) + ': ' + usd(v) + ' (target pace ' + usd(u.target * (i + 1) / u.days) + ')') + '"/>';
@@ -3025,10 +3044,15 @@ var SNAP = __SNAPSHOT_JSON__;
     $('targets').innerHTML = '<div class="tgrid">' + cards.map(function (u) {
       var big = u === t.total || t.units.length === 1;
       return '<div class="tcard' + (big ? ' total' : '') + '"><div class="hd"><b>' + esc(u.name) + '</b><span class="pill ' + u.status + '">' + STATUS_L[u.status] + '</span></div>' +
-        '<div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')' +
+        '<div class="tinfo"><div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')' +
         (u.ytd ? '<br>' + t.year + ' so far: ' + usd(u.ytd.actual) + ' against ' + usd(u.ytd.target) + ' (' + Math.round(100 * u.ytd.actual / (u.ytd.target || 1)) + '%), year target ' + usd(u.ytd.full) : '') + '</span></div>' +
-        '<span class="basis">' + esc(basis(u)) + '</span>' + tchart(u, big) + '</div>';
+        '<span class="basis">' + esc(basis(u)) + '</span></div><div class="tch" data-i="' + cards.indexOf(u) + '"></div></div>';
     }).join('') + '</div>';
+    // Draw each chart at the width its box got
+    [].forEach.call($('targets').querySelectorAll('.tch'), function (box) {
+      var u = cards[+box.getAttribute('data-i')];
+      box.innerHTML = tchart(u, u === t.total || t.units.length === 1, box.clientWidth);
+    });
   }
 
   // ---- How long orders to chase have waited: $ per reason, split by age
