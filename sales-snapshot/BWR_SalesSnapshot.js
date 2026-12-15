@@ -103,6 +103,11 @@
  * Version 9.5 — the page fills wide screens (up to 1800px; charts stretch with it, target cards fill the row), and
  * charts print their numbers: every column of the trend and SO Type charts (every other one on phones), and the amounts
  * in the follow-up age bars.
+ * Version 9.6 — "What changed the Approved SO Total" is now Orders Approved × Average Approved SO = Approved SO Total,
+ * what drove the change (two bars that add up to it) and the biggest orders behind it (with their share of the total).
+ * Tapping a store or Sales Rep in "Approved SO Total by store" lists its approved sales orders, for these two weeks or
+ * the two before. Follow-up bars are 100% per kind, split by age. Each target card says what its target is built from.
+ * Fix: the "no target yet" note showed this year instead of last year (regex escaping in the page).
  * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
  * 13-month trend has the same month last year.
  *
@@ -114,7 +119,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.5.0 · 2026-12-15';
+const BWR_VERSION = '9.6.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -676,7 +681,10 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
   return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods,
-    months: ctx.months, open: opts.only ? [] : bwrOpenOrders_(all, asOf) };
+    months: ctx.months, open: opts.only ? [] : bwrOpenOrders_(all, asOf),
+    // Orders approved in these two weeks (1) or the two before (0), for the lists behind "by store" and "What changed".
+    appr: opts.only ? [] : all.filter(o => bwrIn_(o.ApprovedDate, ctx.cur) || bwrIn_(o.ApprovedDate, ctx.prev)).map(o =>
+      [o.SOId, o.Number, o.Customer || '(no name)', o.CustomerId || '', o.Store, o.Segment, o.Type, o.Rep, Math.round(o.Total), o.ApprovedDate, bwrIn_(o.ApprovedDate, ctx.cur) ? 1 : 0, o.Unit]) };
 }
 
 /**
@@ -749,20 +757,20 @@ function bwrTargetPlan_(list, unitRows, dataFrom, asOf) {
   const hasMonth = ym => dataFrom <= bwrAddDays_(ym + '-01', 7);
   Object.keys(unitRows).forEach(u => {
     if (u === 'Unassigned') return;
-    const act = {};
-    unitRows[u].forEach(o => { if (o.ApprovedDate) { const k = o.ApprovedDate.slice(0, 7); act[k] = (act[k] || 0) + o.Total; } });
+    const act = {}, cnt = {};
+    unitRows[u].forEach(o => { if (o.ApprovedDate) { const k = o.ApprovedDate.slice(0, 7); act[k] = (act[k] || 0) + o.Total; cnt[k] = (cnt[k] || 0) + 1; } });
     const plan = {};
     for (let y = year - 1; y <= year + 1; y++) {
       const t = set[u + '|' + y] || {}, mos = [];
       for (let m = 1; m <= 12; m++) mos.push(('0' + m).slice(-2));
       if (t.annual > 0) {
         const fullLy = mos.every(m => hasMonth((y - 1) + '-' + m)), lyTot = mos.reduce((sum, m) => sum + (act[(y - 1) + '-' + m] || 0), 0);
-        mos.forEach(m => { plan[y + '-' + m] = { usd: t.annual * (fullLy && lyTot > 0 ? (act[(y - 1) + '-' + m] || 0) / lyTot : 1 / 12), auto: false }; });
+        mos.forEach(m => { plan[y + '-' + m] = { usd: t.annual * (fullLy && lyTot > 0 ? (act[(y - 1) + '-' + m] || 0) / lyTot : 1 / 12), auto: false, annual: t.annual, spread: fullLy && lyTot > 0 ? 'pattern' : 'even' }; });
       } else {
         const g = t.growth !== null && t.growth !== undefined ? t.growth : BWR.TARGET_GROWTH;
         mos.forEach(m => {
           const ly = (y - 1) + '-' + m;
-          if (hasMonth(ly) && act[ly] > 0) plan[y + '-' + m] = { usd: act[ly] * (1 + g), auto: !t.store || t.growth === null, growth: g };
+          if (hasMonth(ly) && act[ly] > 0) plan[y + '-' + m] = { usd: act[ly] * (1 + g), auto: !t.store || t.growth === null, growth: g, ly: Math.round(act[ly]), lyN: cnt[ly] || 0 };
         });
       }
     }
@@ -920,7 +928,7 @@ function bwrBuildView_(v, ctx) {
       return { name: k, what: rs[0].Segment === 'sales' ? 'quote' : 'order', cur: a.approved.usd, prev: p.approved.usd, quotes: a.created.n, quotesPrev: p.created.n,
         lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
     }).filter(x => x.quotes + x.quotesPrev + x.cur + x.prev > 0).sort((x, y) => (y.cur - x.cur) || (y.quotes - x.quotes));
-    breakdown = { by: b.title, rows: rows.slice(0, BWR.MAX_BREAKDOWN) };
+    breakdown = { by: b.title, key: b.key, rows: rows.slice(0, BWR.MAX_BREAKDOWN) };
   }
   let others = null;
   if (v.others) {
@@ -1068,7 +1076,7 @@ function bwrTargetStatus_(unit, rows, byMonth, mo) {
     ytd = { target: Math.round(tgt), actual: Math.round(act), full: Math.round(full), months: m };
   }
   return bwrTargetVerdict_({ name: unit, target: target, mtd: daily[daily.length - 1] || 0, days: days, elapsed: elapsed, daily: daily,
-    auto: tm.auto, growth: tm.growth, ytd: ytd });
+    auto: tm.auto, growth: tm.growth, ytd: ytd, ly: tm.ly, lyN: tm.lyN, annual: tm.annual, spread: tm.spread });
 }
 /** Adds the pace to a {target, mtd, days, elapsed}: projected month end, the gap, and Ahead / On target / Behind. */
 function bwrTargetVerdict_(t) {
@@ -1236,7 +1244,7 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
     periods: s.periods.map(bwrRangeText_), targets: BWR.TARGETS, views: s.views, models: s.models,
     months: s.months.map(m => ({ label: m.label, short: m.short, partial: m.partial, has: m.has, ly: !!m.ly,
       lyLabel: m.ly ? bwrRangeText_(m.ly) : '' })),
-    ageBands: BWR.AGE_BANDS, open: s.open, targetBand: BWR.TARGET_BAND,
+    ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND,
     links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
@@ -2322,6 +2330,37 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .links a.on { color: #fff; background: rgba(255,255,255,.1); box-shadow: inset 0 -2px 0 var(--brass-hi); }
   .dtall { flex: none; height: 34px; padding: 0 12px; border: 1px solid var(--brass-hi); border-radius: 8px; background: transparent; color: var(--brass-hi); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
   .dtall:hover { background: var(--brass-hi); color: var(--iron); }
+  /* What changed */
+  .eq { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr); gap: 10px; align-items: stretch; }
+  .eq .t { display: grid; gap: 2px; background: #fff; border: 1px solid #DDE3E2; border-radius: 10px; padding: 12px 14px; }
+  .eq .t.main { border-color: var(--iron); box-shadow: inset 0 0 0 1px var(--iron); }
+  .eq .l { font-size: 12.5px; color: var(--ink-3); } .eq .v { font-size: 26px; font-weight: 650; font-feature-settings: var(--mono-num); line-height: 1.1; }
+  .eq .c { font-size: 13px; font-weight: 650; font-feature-settings: var(--mono-num); } .eq .c.up { color: var(--good); } .eq .c.down { color: var(--bad); }
+  .eq .w { font-size: 12.5px; color: var(--ink-3); font-feature-settings: var(--mono-num); }
+  .eq .op { align-self: center; font-size: 24px; font-weight: 300; color: var(--ink-3); }
+  .bb { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; margin-top: 18px; }
+  .bb h3 { margin: 0 0 8px; font-size: 13.5px; font-weight: 650; color: var(--ink-2); }
+  .dv { display: grid; grid-template-columns: 170px minmax(0, 1fr) 80px; gap: 10px; align-items: center; padding: 5px 0; font-size: 13.5px; }
+  .dv .tk { position: relative; height: 16px; } .dv .mid { position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: #B9C3C2; }
+  .dv .tk i { position: absolute; top: 0; height: 16px; border-radius: 3px; } .dv .tk i.up { background: var(--good); } .dv .tk i.down { background: var(--bad); }
+  .dv .vv { text-align: right; font-weight: 650; font-feature-settings: var(--mono-num); } .dv .vv.up { color: var(--good); } .dv .vv.down { color: var(--bad); }
+  .bg { display: grid; grid-template-columns: minmax(0, 1fr) 90px 64px; grid-template-rows: auto auto; column-gap: 10px; align-items: center; padding: 5px 0; border-bottom: 1px solid #E1E6E5; font-size: 13.5px; }
+  .bg:last-child { border-bottom: 0; }
+  .bg .nm { grid-row: 1 / 3; min-width: 0; font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .bg .nm .sub { display: block; font-weight: 400; }
+  .bg .sh { grid-column: 2; grid-row: 1 / 3; height: 8px; background: #E1E6E5; border-radius: 4px; overflow: hidden; } .bg .sh i { display: block; height: 100%; background: var(--bar); }
+  .bg b { grid-column: 3; text-align: right; font-feature-settings: var(--mono-num); } .bg .pc { grid-column: 3; text-align: right; font-size: 11.5px; color: var(--ink-3); }
+  /* By store: rows open their order list */
+  .row.brk { cursor: pointer; border-radius: 6px; } .row.brk:hover { background: #EBF0EF; } .row.brk.on { background: #E4EAE9; }
+  .row.brk:focus-visible { outline: 2px solid var(--iron); outline-offset: 1px; }
+  .blist { padding: 8px 0 14px; } .blist .seg { margin-bottom: 8px; } .bhint { margin: 0 0 6px; }
+  .ag-row .t small { display: block; font-size: 11.5px; font-weight: 400; color: var(--ink-3); }
+  .tcard .basis { display: block; margin-top: 4px; font-size: 12px; color: var(--ink-3); }
+  @media (max-width: 860px) {
+    .eq { grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); } .eq .t.main { grid-column: 1 / -1; } .eq .op:nth-of-type(2) { display: none; }
+    .eq .v { font-size: 22px; } .bb { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+    .dv { grid-template-columns: 112px minmax(0, 1fr) 62px; font-size: 13px; }
+    .bg { grid-template-columns: minmax(0, 1fr) 64px; } .bg .sh { display: none; } .bg b, .bg .pc { grid-column: 2; }
+  }
   /* Folded tables and notes */
   details.dt { margin-top: 16px; }
   details.dt > summary { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; padding: 9px 16px 9px 10px; border-radius: 9px;
@@ -2951,7 +2990,16 @@ var SNAP = __SNAPSHOT_JSON__;
     });
     return out + '</svg>';
   }
+  function basis(u) {
+    if (u.name === 'All together') return 'Target: the stores’ targets added up';
+    if (u.annual) return 'Target: ' + usd(u.annual) + ' for the year, spread ' + (u.spread === 'pattern' ? 'like last year’s months' : 'evenly over 12 months');
+    if (u.ly == null) return '';
+    var lyMonth = (m0month || '').replace(/(\\d{4})$/, function (y) { return y - 1; });
+    return 'Target: ' + lyMonth + ' ' + usd(u.ly) + ' (' + num(u.lyN) + (u.lyN === 1 ? ' order' : ' orders') + ') + ' + Math.round(100 * u.growth) + '%' + (u.lyN < 8 ? ' · few orders, so this target is rough' : '');
+  }
+  var m0month = '';
   function targets(m) {
+    m0month = (m.targets || {}).month || '';
     var t = m.targets || { units: [], missing: [] }, sec = $('s-targets');
     if (!t.units.length && (m.kind === 'online' || !t.missing.length)) { sec.style.display = 'none'; return; }
     sec.style.display = '';
@@ -2959,7 +3007,7 @@ var SNAP = __SNAPSHOT_JSON__;
     if (!t.units.length) {
       $('targets-say').textContent = 'No target for ' + t.month + ' yet.';
       $('targets-how').textContent = 'Each month’s target is the same month last year + ' + Math.round(100 * t.growth) + '%, and the Hub has no data for ' +
-        t.month.replace(/\d{4}$/, function (y) { return y - 1; }) + '. An annual target per store can be set in the Hub tab BWR_TARGETS (run bwrSetupTargets()).';
+        t.month.replace(/\\d{4}$/, function (y) { return y - 1; }) + '. An annual target per store can be set in the Hub tab BWR_TARGETS (run bwrSetupTargets()).';
       $('targets').innerHTML = '<div class="plot empty">Targets show here once the Hub holds the same month last year.</div>';
       return;
     }
@@ -2978,7 +3026,7 @@ var SNAP = __SNAPSHOT_JSON__;
       return '<div class="tcard' + (big ? ' total' : '') + '"><div class="hd"><b>' + esc(u.name) + '</b><span class="pill ' + u.status + '">' + STATUS_L[u.status] + '</span></div>' +
         '<div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')' +
         (u.ytd ? '<br>' + t.year + ' so far: ' + usd(u.ytd.actual) + ' against ' + usd(u.ytd.target) + ' (' + Math.round(100 * u.ytd.actual / (u.ytd.target || 1)) + '%), year target ' + usd(u.ytd.full) : '') + '</span></div>' +
-        tchart(u, big) + '</div>';
+        '<span class="basis">' + esc(basis(u)) + '</span>' + tchart(u, big) + '</div>';
     }).join('') + '</div>';
   }
 
@@ -2991,65 +3039,88 @@ var SNAP = __SNAPSHOT_JSON__;
       .sort(function (x, y) { return y.t - x.t; });
     var mx = a[0].t || 1, old = 0, all = 0;
     a.forEach(function (r) { old += r.usd[2] + r.usd[3]; all += r.t; });
-    return '<div class="ag"><p class="ag-h">' + (all ? Math.round(100 * old / all) + '% of the money has waited 60 days or more.' : '') + '</p>' +
+    return '<div class="ag"><p class="ag-h">' + (all ? Math.round(100 * old / all) + '% of the money has waited 60 days or more. Each bar is one kind, split by how long its orders have waited; the amount is on the right.' : '') + '</p>' +
       '<div class="ag-key">' + AGE_L.map(function (l, i) { return '<span><i style="background:' + AGE[i] + '"></i>' + l + '</span>'; }).join('') + '</div>' +
       a.map(function (r) {
         var segs = r.usd.map(function (v, i) {
-          return v > 0 ? '<i style="width:' + (100 * v / mx) + '%;background:' + AGE[i] + '" data-tip="' +
-            esc(REASONS[r.key] + ', ' + AGE_L[i].toLowerCase() + ': ' + usd(v) + ', ' + num(r.n[i]) + (r.n[i] === 1 ? ' order' : ' orders')) + '">' + (v / mx >= .09 ? '<span>' + usd(v) + '</span>' : '') + '</i>' : '';
+          return v > 0 ? '<i style="width:' + (100 * v / (r.t || 1)) + '%;background:' + AGE[i] + '" data-tip="' +
+            esc(REASONS[r.key] + ', ' + AGE_L[i].toLowerCase() + ': ' + usd(v) + ', ' + num(r.n[i]) + (r.n[i] === 1 ? ' order' : ' orders')) + '">' + (v / (r.t || 1) >= .12 ? '<span>' + Math.round(100 * v / r.t) + '%</span>' : '') + '</i>' : '';
         }).join('');
         var dim = chaseState.reason && chaseState.reason !== r.key;
         return '<button class="ag-row' + (dim ? ' dim' : '') + '" data-r="' + r.key + '" aria-pressed="' + (chaseState.reason === r.key) + '">' +
-          '<span class="nm">' + esc(REASONS[r.key]) + '</span><span class="st">' + segs + '</span><span class="t">' + usd(r.t) + '</span></button>';
+          '<span class="nm">' + esc(REASONS[r.key]) + '</span><span class="st">' + segs + '</span><span class="t">' + usd(r.t) + '<small>' + num(r.n.reduce(function (x, y) { return x + y; }, 0)) + ' orders</small></span></button>';
       }).join('') + '</div>';
   }
 
-  // ---- What changed approved sales: before → number of jobs → size of jobs → now
+  // ---- Orders approved in these two weeks (1) or the two before (0): SNAP.appr, filtered to the view
+  var A = { id: 0, so: 1, cust: 2, cid: 3, store: 4, seg: 5, type: 6, rep: 7, usd: 8, date: 9, cur: 10, unit: 11 };
+  function apprFor(m) {
+    var f = m.openFilter || {};
+    return (SNAP.appr || []).filter(function (o) { return (!f.seg || o[A.seg] === f.seg) && (!f.store || o[A.store] === f.store); });
+  }
+  function orderRows(list, showRep) {
+    return '<table class="cards"><thead><tr><th>Customer</th><th class="hide-s">SO Type</th>' + (showRep ? '<th class="hide-s">Sales Rep</th>' : '') + '<th>Approved On</th><th class="r">SO Total</th></tr></thead><tbody>' +
+      list.map(function (o) {
+        return '<tr><td class="c"><b>' + to('customer', o[A.cid], esc(o[A.cust]), 'Open ' + o[A.cust] + ' in Striven') + '</b><span class="sub">' +
+          to('order', o[A.id], 'SO ' + esc(o[A.so]) + '<span class="ext" aria-hidden="true"> ↗</span>', 'Open sales order ' + o[A.so] + ' in Striven') + '</span></td>' +
+          '<td class="hide-s">' + esc(o[A.type]) + '</td>' + (showRep ? '<td class="hide-s">' + esc(o[A.rep]) + '</td>' : '') +
+          '<td class="why">' + esc(o[A.date]) + '</td><td class="r">' + usd(o[A.usd]) + '</td></tr>';
+      }).join('') + '</tbody></table>';
+  }
+
+  // ---- What changed the Approved SO Total: Orders Approved × Average Approved SO = Approved SO Total, what drove it, the biggest orders
   function bridge(m) {
     var sec = $('s-bridge'), el = $('bridge');
     sec.style.display = m.kind === 'online' ? 'none' : '';
     if (!m.bridge) { $('bridge-say').textContent = m.bridgeNote; el.innerHTML = ''; return; }
-    var b = m.bridge, J = b.jobs, Z = b.size, dj = J.now - J.before;
-    var jobsLabel = dj > 0 ? num(dj) + ' more ' + (dj === 1 ? 'order' : 'orders') : dj < 0 ? num(-dj) + ' fewer ' + (dj === -1 ? 'order' : 'orders') : 'Same number of orders';
-    var sizeLabel = Math.abs(Z.now - Z.before) < 50 ? 'Same size of order' : Z.now > Z.before ? 'Bigger orders' : 'Smaller orders';
-    var say = 'The Approved SO Total ' + (b.end >= b.start ? 'rose' : 'fell') + ' from ' + usd(b.start) + ' to ' + usd(b.end) + '. ';
-    var bits = [];
-    if (dj) bits.push(jobsLabel.charAt(0).toLowerCase() + jobsLabel.slice(1) + ' were approved (' + J.now + ' against ' + J.before + '), ' +
-      (J.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(J.effect)));
-    if (Math.abs(Z.effect) >= 50) bits.push('the Average Approved SO was ' + (Z.now > Z.before ? 'bigger' : 'smaller') + ' (' + usd(Z.now) + ' against ' + usd(Z.before) + '), ' +
-      (Z.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(Z.effect)));
-    say += bits.length ? bits.join('; ').replace(/^./, function (c) { return c.toUpperCase(); }) + '.' : '';
-    $('bridge-say').textContent = say;
+    var b = m.bridge, J = b.jobs, Z = b.size, d = b.end - b.start;
+    var pct = function (now, was) { return was ? Math.round(100 * (now - was) / was) : null; };
+    var chg = function (now, was, f) {
+      var x = now - was, p = pct(now, was);
+      if (Math.abs(x) < (f === 'n' ? 1 : 50)) return '<span class="c">same</span>';
+      return '<span class="c ' + (x > 0 ? 'up' : 'down') + '">' + (x > 0 ? '▲ ' : '▼ ') + (f === 'n' ? num(Math.abs(x)) : usd(Math.abs(x))) + (p != null ? ' (' + (x > 0 ? '+' : '−') + Math.abs(p) + '%)' : '') + '</span>';
+    };
+    var tile = function (label, now, was, f, main) {
+      return '<div class="t' + (main ? ' main' : '') + '"><span class="l">' + label + '</span><b class="v">' + (f === 'n' ? num(now) : usd(now)) + '</b>' + chg(now, was, f) +
+        '<span class="w">was ' + (f === 'n' ? num(was) : usd(was)) + '</span></div>';
+    };
+    var eq = '<div class="eq">' + tile('Orders Approved', J.now, J.before, 'n') + '<span class="op" aria-hidden="true">×</span>' +
+      tile('Average Approved SO', Z.now, Z.before, 'usd') + '<span class="op" aria-hidden="true">=</span>' + tile('Approved SO Total', b.end, b.start, 'usd', true) + '</div>';
 
-    var W = 760, H = 320, top = 34, base = 240, colW = W / 4, bw = 104;
-    var run = [b.start, b.start + J.effect, b.end];
-    var mx = Math.max.apply(null, run) * 1.1 || 1, mn = Math.min(0, Math.min.apply(null, run));
-    var Y = function (v) { return top + (mx - v) * (base - top) / (mx - mn); };
-    var cx = function (i) { return colW * i + colW / 2; };
-    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(say) + '">';
-    out += '<line x1="0" x2="' + W + '" y1="' + Y(0) + '" y2="' + Y(0) + '" stroke="#C2CBCA"/>';
-    function col(i, from, to, fill, value, label, detail, tip) {
-      var y = Math.min(Y(from), Y(to)), h = Math.max(2, Math.abs(Y(to) - Y(from)));
-      out += '<rect x="' + (cx(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + fill + '" data-tip="' + esc(tip) + '"/>';
-      out += '<text x="' + cx(i) + '" y="' + (y - 10) + '" text-anchor="middle" font-size="18" font-weight="640" fill="var(--ink)">' + esc(value) + '</text>';
-      out += '<text x="' + cx(i) + '" y="' + (base + 30) + '" text-anchor="middle" font-size="14.5" font-weight="620" fill="var(--ink)">' + esc(label) + '</text>';
-      out += '<text x="' + cx(i) + '" y="' + (base + 51) + '" text-anchor="middle" font-size="13" fill="var(--ink-3)">' + esc(detail) + '</text>';
+    // What drove the change: the two parts add up exactly to the change in the total
+    var sc = Math.max(Math.abs(J.effect), Math.abs(Z.effect), 1);
+    var drv = function (label, v) {
+      var w = 50 * Math.abs(v) / sc;
+      return '<div class="dv"><span class="nm">' + label + '</span><span class="tk"><span class="mid"></span><i class="' + (v >= 0 ? 'up' : 'down') + '" style="' + (v >= 0 ? 'left:50%' : 'right:50%') + ';width:' + w + '%"></i></span>' +
+        '<span class="vv ' + (v >= 0 ? 'up' : 'down') + '">' + (v >= 0 ? '+' : '−') + usd(Math.abs(v)) + '</span></div>';
+    };
+    var dj = J.now - J.before;
+    var jl = dj > 0 ? num(dj) + ' more orders' : dj < 0 ? num(-dj) + ' fewer orders' : 'Same number of orders';
+    var zl = Math.abs(Z.now - Z.before) < 50 ? 'Same size of order' : Z.now > Z.before ? 'Bigger orders on average' : 'Smaller orders on average';
+    var drive = '<div class="drv"><h3>What drove the ' + (d >= 0 ? '+' : '−') + usd(Math.abs(d)) + '</h3>' + drv(jl, J.effect) + drv(zl, Z.effect) + '</div>';
+
+    // The biggest orders behind it
+    var cur = apprFor(m).filter(function (o) { return o[A.cur] === 1; }).sort(function (x, y) { return y[A.usd] - x[A.usd]; });
+    var big = cur.slice(0, 3), top = big[0];
+    var bigH = big.length ? '<div class="bigs"><h3>Biggest orders approved these two weeks</h3>' + big.map(function (o) {
+      return '<div class="bg"><span class="nm">' + to('customer', o[A.cid], esc(o[A.cust]), 'Open ' + o[A.cust] + ' in Striven') + '<span class="sub">' +
+        to('order', o[A.id], 'SO ' + esc(o[A.so]), 'Open sales order ' + o[A.so] + ' in Striven') + ' · ' + esc(o[A.unit]) + '</span></span>' +
+        '<span class="sh"><i style="width:' + Math.round(100 * o[A.usd] / (b.end || 1)) + '%"></i></span><b>' + usd(o[A.usd]) + '</b><span class="pc">' + Math.round(100 * o[A.usd] / (b.end || 1)) + '% of total</span></div>';
+    }).join('') + '</div>' : '';
+
+    var say = 'The Approved SO Total ' + (d >= 0 ? 'rose ' : 'fell ') + usd(Math.abs(d)) + (b.start ? ' (' + Math.abs(pct(b.end, b.start)) + '%)' : '') + ' to ' + usd(b.end) + '. ' +
+      num(J.now) + ' orders were approved against ' + num(J.before) + ', at ' + usd(Z.now) + ' each on average against ' + usd(Z.before) + '.';
+    if (top && b.end && top[A.usd] / b.end >= .25) {
+      var rest = b.end - top[A.usd];
+      say += ' One order is ' + Math.round(100 * top[A.usd] / b.end) + '% of it: ' + top[A.cust] + ', ' + usd(top[A.usd]) + '. Without it the total would be ' + usd(rest) +
+        (rest < b.start ? ', below the ' + usd(b.start) + ' before.' : '.');
     }
-    function link(i, v) { out += '<line x1="' + (cx(i) + bw / 2) + '" x2="' + (cx(i + 1) - bw / 2) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#97A6AD" stroke-dasharray="3 3"/>'; }
-    var j1 = b.start + J.effect;
-    col(0, 0, b.start, 'var(--steel)', usd(b.start), 'The two weeks before', J.before + ' orders, ' + usd(Z.before) + ' each', 'The two weeks before: ' + usd(b.start));
-    link(0, b.start);
-    col(1, b.start, j1, J.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(J.effect), jobsLabel, J.now + ' orders against ' + J.before,
-      jobsLabel + ': ' + signed(J.effect));
-    link(1, j1);
-    col(2, j1, b.end, Z.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(Z.effect), sizeLabel, usd(Z.now) + ' against ' + usd(Z.before),
-      sizeLabel + ' (average ' + usd(Z.now) + ' against ' + usd(Z.before) + '): ' + signed(Z.effect));
-    link(2, b.end);
-    col(3, 0, b.end, 'var(--bar)', usd(b.end), 'These two weeks', J.now + ' orders, ' + usd(Z.now) + ' each', 'These two weeks: ' + usd(b.end));
-    el.innerHTML = '<div class="plot wf">' + out + '</svg></div>';
+    $('bridge-say').textContent = say;
+    el.innerHTML = '<div class="plot">' + eq + '<div class="bb">' + drive + bigH + '</div></div>';
   }
 
   // ---- Approved sales by store / rep: two bars each, plus quotes against normal
+  var brk = { name: null, p: 1, all: false };
   function breakdown(m) {
     var sec = $('s-break');
     if (!m.breakdown || !m.breakdown.rows.length) { sec.style.display = 'none'; return; }
@@ -3079,16 +3150,39 @@ var SNAP = __SNAPSHOT_JSON__;
         (r.lo == null ? '' : '<span class="band" style="left:' + P(r.lo) + '%;width:' + Math.max(1, P(r.hi) - P(r.lo)) + '%"></span>') +
         '<span class="dot ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '" style="left:' + P(r.quotes) + '%"></span></div>';
     }
-    $('break').innerHTML = '<div class="plot"><div class="rows">' + rows.map(function (r) {
+    var KEY = { Unit: A.unit, Store: A.store, Rep: A.rep }[m.breakdown.key] || A.unit, mine = apprFor(m);
+    if (brk.name && !rows.some(function (r) { return r.name === brk.name; })) brk = { name: null, p: 1, all: false };
+    function olist(r) {
+      var all = mine.filter(function (o) { return String(o[KEY]) === String(r.name); }).sort(function (x, y) { return y[A.usd] - x[A.usd]; });
+      var c = all.filter(function (o) { return o[A.cur] === 1; }), p0 = all.filter(function (o) { return o[A.cur] === 0; }), pick = brk.p ? c : p0;
+      var sum = function (l) { return l.reduce(function (t, o) { return t + o[A.usd]; }, 0); };
+      var shown = brk.all ? pick : pick.slice(0, 10);
+      return '<div class="blist"><div class="seg" role="group" aria-label="Period"><button data-p="1" aria-pressed="' + (brk.p === 1) + '">These two weeks: ' + num(c.length) + ', ' + usd(sum(c)) + '</button>' +
+        '<button data-p="0" aria-pressed="' + (brk.p === 0) + '">' + BEFORE.replace(/^t/, 'T') + ': ' + num(p0.length) + ', ' + usd(sum(p0)) + '</button></div>' +
+        (pick.length ? orderRows(shown, m.breakdown.key !== 'Rep') + (pick.length > shown.length ? '<button class="more" id="brk-more">Show all ' + num(pick.length) + '</button>' : '')
+          : '<p class="sub">No orders approved.</p>') + '</div>';
+    }
+    $('break').innerHTML = '<div class="plot"><p class="sub bhint">Tap a ' + (m.breakdown.key === 'Rep' ? 'Sales Rep' : 'store') + ' to list its approved sales orders.</p><div class="rows">' + rows.map(function (r) {
       var q = num(r.quotes) + (r.quotes === 1 ? ' quote' : ' quotes');
       var usual = r.lo == null ? '' : 'normally ' + range(r.lo, r.hi, 'n');
-      return '<div class="row brk"><div class="nm" title="' + esc(r.name) + '">' + esc(r.name) + '</div>' +
+      var on = brk.name === r.name;
+      return '<div class="row brk' + (on ? ' on' : '') + '" role="button" tabindex="0" aria-expanded="' + on + '" data-n="' + esc(r.name) + '"><div class="nm" title="' + esc(r.name) + '">' + esc(r.name) + '</div>' +
         '<div class="pair">' +
         '<div class="ln" data-tip="' + esc(r.name + ', these two weeks: ' + usd(r.cur)) + '"><i class="now" style="width:' + (100 * r.cur / mx) + '%"></i><span>' + usd(r.cur) + '</span></div>' +
         '<div class="ln" data-tip="' + esc(r.name + ', ' + BEFORE + ': ' + usd(r.prev)) + '"><i class="was" style="width:' + (100 * r.prev / mx) + '%"></i><span class="dim">' + usd(r.prev) + '</span></div></div>' +
         '<div class="q"><span class="qn"><b>' + num(r.quotes) + '</b> ' + (r.what || 'quote') + (r.quotes === 1 ? '' : 's') + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
-        (r.dir < 0 ? 'Fewer than normal (' + range(r.lo, r.hi, 'n') + ')' : r.dir > 0 ? 'More than normal (' + range(r.lo, r.hi, 'n') + ')' : esc(usual)) + '</span></div></div>';
+        (r.dir < 0 ? 'Fewer than normal (' + range(r.lo, r.hi, 'n') + ')' : r.dir > 0 ? 'More than normal (' + range(r.lo, r.hi, 'n') + ')' : esc(usual)) + '</span></div></div>' +
+        (on ? olist(r) : '');
     }).join('') + '</div></div>';
+    Array.prototype.forEach.call(document.querySelectorAll('#break .row.brk'), function (el) {
+      var go = function () { var n = el.getAttribute('data-n'); brk = brk.name === n ? { name: null, p: 1, all: false } : { name: n, p: 1, all: false }; breakdown(m); };
+      el.addEventListener('click', go);
+      el.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('#break .blist .seg button'), function (bt) {
+      bt.addEventListener('click', function () { brk.p = +bt.getAttribute('data-p'); brk.all = false; breakdown(m); });
+    });
+    if ($('brk-more')) $('brk-more').addEventListener('click', function () { brk.all = true; breakdown(m); });
   }
 
   // ---- Days from Created to Fully Invoiced: one bar per group, its steps add up to the whole job
