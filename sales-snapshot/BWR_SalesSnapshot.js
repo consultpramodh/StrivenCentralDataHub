@@ -42,6 +42,8 @@
  *   Striven_SOStatus_ReportAPI                 report URL for sales orders (contains the report's access key)
  *   Striven_TasksVsSO_ReportAPI                report URL for tasks (contains the report's access key)
  *   Striven_Transactions_ReportAPI             optional; report URL for payments / receipts / refunds (Collections)
+ *   Striven_Tasks_ReportAPI                    optional; report URL for every task since 2023, with Type and Date Created
+ *                                              (adds "booked" to job timing; read by the nightly sync)
  *   BWR_RECIPIENTS                             comma-separated emails
  *   BWR_SNAPSHOT_URL                           optional; the web app link used in the email
  *   BWR_INSTALL_ORDER_TYPES                    optional; order types that always need an install (e.g. "Fireplace")
@@ -121,7 +123,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.9 · 2026-12-15';
+const BWR_VERSION = '10.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -147,7 +149,10 @@ const BWR = {
   // Goals in days. inProgressToServiced / servicedToInvoiced time Service Work Orders; serviceNotDone puts an In Progress
   // service order on the follow-up list when its service task is still not Done after that many days.
   TARGETS: { quoteToApproved: 14, approvedToInstalled: 21, installedToInvoiced: 3, quoteStale: 30, approvedNotInvoiced: 30,
-    inProgressToServiced: 14, servicedToInvoiced: 3, serviceNotDone: 14 },
+    inProgressToServiced: 14, servicedToInvoiced: 3, serviceNotDone: 14,
+    // The booked steps split the ones above: approvedToBooked + bookedToInstalled = approvedToInstalled, and
+    // createdToBooked + bookedToServiced = inProgressToServiced. invoicedToPaid: Fully Invoiced -> open balance 0.
+    approvedToBooked: 7, bookedToInstalled: 14, createdToBooked: 3, bookedToServiced: 11, invoicedToPaid: 30 },
   AGE_BANDS: [30, 60, 90, 180],    // open sales orders: under 30, 30–59, 60–89, 90–179, 180 days or more
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
@@ -186,7 +191,7 @@ const BWR_TARGET_COLS = ['Store', 'Year', 'Annual target: Approved SO Total ($)'
 // Sheet columns. Some are no longer read; they stay so existing sheets keep their column positions.
 const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'CustomerId', 'Customer', 'Total',
   'StatusId', 'Status', 'InvoiceStatusId', 'DateCreated', 'ApprovedDate', 'InvoicedDate', 'LastUpdated', 'IsChangeOrder', 'ParentId', 'StoreSource', 'DetailSyncedAt', 'NeedsDetail',
-  'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError'];
+  'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError', 'Balance', 'PaidDate', 'PaidSource'];
 const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
@@ -443,6 +448,8 @@ function bwrPrepareRows_(orders, tasks, opts) {
       const ts = bySo[o.SOId] || [], jt = jobBySo[o.SOId] || [];
       const doneOf = k => jt.filter(t => t.Kind === k && isDone(t)).map(doneDay).filter(Boolean).sort();
       const serviced = doneOf('SERVICE'), delivered = doneOf('DELIVERY'), goBacks = doneOf('GO_BACK');
+      // The day the first install / delivery / service task was created: the job was booked
+      const bookedOf = kinds => jt.filter(t => kinds.indexOf(t.Kind) >= 0 && !/cancel/i.test(String(t.Status || '')) && t.CreatedOn).map(t => t.CreatedOn).sort()[0] || '';
       const done = ts.filter(t => Number(t.StatusId) === BWR.TASK.DONE && t.DoneDate);
       const full = done.filter(t => !t.InstallResult || BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
       const partial = done.filter(t => t.InstallResult && !BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
@@ -467,6 +474,8 @@ function bwrPrepareRows_(orders, tasks, opts) {
         ApprovedDate: oldFallback ? '' : (o.ApprovedDate || ''),
         ApprovedSource: o.ApprovedSource || '',
         InvoicedDate: o.InvoicedDate || '',
+        PaidDate: o.PaidDate || '',
+        InstallBooked: bookedOf(['INSTALL']), DeliveryBooked: bookedOf(['DELIVERY']), ServiceBooked: bookedOf(['SERVICE']),
         InstalledDate: full.map(t => t.DoneDate).sort()[0] || '',
         InstallScheduled: open.map(t => t.StartDate).filter(Boolean).sort()[0] || '',
         InstallProblem: partial.length ? String(partial[partial.length - 1].InstallResult) : '',
@@ -492,6 +501,7 @@ function bwrPrepareRows_(orders, tasks, opts) {
     o.WorkDate = o.Segment === 'service' ? o.ServicedDate : (o.InstalledDate || o.DeliveredDate);
     o.WorkKind = o.Segment === 'service' ? 'service' : o.InstalledDate || o.NeedsInstall && !o.HasDelivery ? 'install'
       : o.DeliveredDate || o.HasDelivery ? 'delivery' : o.NeedsInstall ? 'install' : 'none';
+    o.BookedDate = o.WorkKind === 'service' ? o.ServiceBooked : o.WorkKind === 'install' ? o.InstallBooked : o.WorkKind === 'delivery' ? o.DeliveryBooked : '';
   });
   return rows;
 }
@@ -576,6 +586,8 @@ function bwrJobTiming_(rows, end) {
   const jobs = {}, leftOut = {};
   const skip = why => { leftOut[why] = (leftOut[why] || 0) + 1; };
   const ipShare = {};
+  let paidNoted = false;
+  const anyBalance = rows.some(o => o.PaidDate);
   rows.forEach(o => {
     if (o.Segment === 'online' || !bwrIn_(o.InvoicedDate, win)) return;
     const key = o.Type + '|' + o.WorkKind;
@@ -587,30 +599,57 @@ function bwrJobTiming_(rows, end) {
   const groups = Object.keys(jobs).map(key => {
     let list = jobs[key];
     const o0 = list[0], kind = o0.WorkKind, svc = o0.Segment === 'service';
-    let defs, note = '';
+    let defs, notes = [];
+    const share = f => list.filter(o => o[f]).length / (list.length || 1);
+    // A step is split out only when most jobs in the group have its date; the jobs without it are then left out.
+    const keepWith = (f, why) => {
+      const before = list.length;
+      list = list.filter(o => o[f]);
+      if (before > list.length) leftOut[why] = (leftOut[why] || 0) + before - list.length;
+    };
+    const booked = kind !== 'none' && share('BookedDate') >= 0.5;
+    if (booked) keepWith('BookedDate', 'no booked date (task created)');
     if (svc) {
       // Striven's report gives an In Progress date for few service orders: split that step out only when most have one.
-      const share = ipShare[key] && ipShare[key].n ? ipShare[key].real / ipShare[key].n : 0;
-      if (share >= 0.5) {
-        const before = list.length;
-        list = list.filter(o => o.ApprovedReal);
-        if (before > list.length) leftOut['no In Progress date'] = (leftOut['no In Progress date'] || 0) + before - list.length;
+      const ip = ipShare[key] && ipShare[key].n ? ipShare[key].real / ipShare[key].n : 0;
+      if (booked) {
+        defs = [['Created → Service booked', 'DateCreated', 'BookedDate', T.createdToBooked],
+          ['Booked → Service Done', 'BookedDate', 'WorkDate', T.bookedToServiced],
+          ['Service Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.servicedToInvoiced]];
+      } else if (ip >= 0.5) {
+        keepWith('ApprovedReal', 'no In Progress date');
         defs = [['Created → In Progress', 'DateCreated', 'ApprovedDate', null],
           ['In Progress → Service Done', 'ApprovedDate', 'WorkDate', T.inProgressToServiced],
           ['Service Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.servicedToInvoiced]];
       } else {
-        note = 'Striven\'s sales order report has no In Progress date for most service orders, so Created → In Progress → Service Done is one step. Add an "In Progress On" column to the report to split it.';
+        notes.push('The day the service was booked comes from the all-tasks report (Script Property Striven_Tasks_ReportAPI); until it has run, Created → Service Done is one step.');
         defs = [['Created → Service Done', 'DateCreated', 'WorkDate', T.inProgressToServiced],
           ['Service Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.servicedToInvoiced]];
       }
     } else if (kind === 'none') {
       defs = [['Created → Approved', 'DateCreated', 'ApprovedDate', T.quoteToApproved],
         ['Approved → Fully Invoiced', 'ApprovedDate', 'InvoicedDate', T.approvedNotInvoiced]];
+    } else if (booked) {
+      defs = [['Created → Approved', 'DateCreated', 'ApprovedDate', T.quoteToApproved],
+        ['Approved → ' + WORK[kind] + ' booked', 'ApprovedDate', 'BookedDate', T.approvedToBooked],
+        ['Booked → ' + WORK[kind] + ' Done', 'BookedDate', 'WorkDate', T.bookedToInstalled],
+        [WORK[kind] + ' Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.installedToInvoiced]];
     } else {
       defs = [['Created → Approved', 'DateCreated', 'ApprovedDate', T.quoteToApproved],
         ['Approved → ' + WORK[kind] + ' Done', 'ApprovedDate', 'WorkDate', T.approvedToInstalled],
         [WORK[kind] + ' Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.installedToInvoiced]];
     }
+    // Paid in full (open balance 0): only once most jobs in the group have a paid date
+    if (share('PaidDate') >= 0.5) {
+      keepWith('PaidDate', 'not paid in full yet');
+      defs.push(['Fully Invoiced → Paid in full', 'InvoicedDate', 'PaidDate', T.invoicedToPaid]);
+    } else if (!paidNoted) {
+      paidNoted = true;
+      notes.push(anyBalance ? 'Paid in full shows once most jobs have a paid date: the sync dates each order the night its open balance reaches 0.'
+        : 'Paid in full needs an "Open Balance" column (and ideally a paid date) in the sales order report.');
+    }
+    const note = notes.join(' ');
+    if (!list.length) return { n: 0 };
     // Each job: the step dates in order, each no earlier than the one before.
     const per = list.map(o => {
       const d = [o[defs[0][1]]].concat(defs.map(x => o[x[2]]));
@@ -1543,10 +1582,12 @@ function bwrReadTable_(ss, name, cols, keyCol) {
   const sh = ss.getSheetByName(name);
   const out = {};
   if (!sh || sh.getLastRow() < 2) return out;
-  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).getValues();
+  // A column added by a later version may not exist in the tab yet: it reads as blank.
+  const width = Math.min(cols.length, sh.getMaxColumns());
+  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, width).getValues();
   vals.forEach(r => {
     const o = {};
-    cols.forEach((c, i) => { o[c] = bwrIsDate_(r[i]) ? bwrDay_(r[i]) : r[i]; });
+    cols.forEach((c, i) => { o[c] = i >= width ? '' : bwrIsDate_(r[i]) ? bwrDay_(r[i]) : r[i]; });
     if (o[keyCol] !== '' && o[keyCol] !== null) { o[keyCol] = String(o[keyCol]); out[o[keyCol]] = o; }
   });
   return out;
@@ -1555,6 +1596,7 @@ function bwrReadTable_(ss, name, cols, keyCol) {
 function bwrWriteTable_(ss, name, cols, map) {
   const sh = ss.getSheetByName(name) || bwrEnsureSheet_(ss, name, cols);
   const rows = Object.keys(map).map(k => cols.map(c => (map[k][c] === undefined || map[k][c] === null) ? '' : map[k][c]));
+  if (sh.getMaxColumns() < cols.length) sh.insertColumnsAfter(sh.getMaxColumns(), cols.length - sh.getMaxColumns());
   sh.getRange(1, 1, 1, cols.length).setValues([cols]);
   if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).clearContent();
   if (rows.length) {
@@ -1594,7 +1636,7 @@ function bwrLog_(caller, ok, msg, calls, rows, secs) {
 
 const BWR_R = {
   PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI', history: 'Striven_SOStatus_History_ReportAPI',
-    tx: 'Striven_Transactions_ReportAPI' },
+    tx: 'Striven_Transactions_ReportAPI', tasksAll: 'Striven_Tasks_ReportAPI' },
   TX: {
     Type: ['Type', 'Transaction Type', 'TransactionType'],
     Number: ['Number', 'Transaction Number', 'Reference'],
@@ -1630,19 +1672,24 @@ const BWR_R = {
     Invoiced: ['Invoiced Total', 'Sales Order: Invoiced Total'],
     LastModified: ['Date Last Modified', 'Sales Order: Date Last Modified', 'LastUpdatedDate'],
     Store: ['Store', 'Store Name', 'Class', 'SO_Class', 'SO Class', 'Sales Order: Class'], // optional column
+    // Optional: what is still owed on the order, and the day it was paid in full ("open balance = 0")
+    Balance: ['Open Balance', 'Balance Due', 'Balance', 'Amount Due', 'Sales Order: Balance Due', 'Sales Order: Open Balance', 'OpenBalance', 'BalanceDue'],
+    PaidOn: ['Paid In Full On', 'Date Paid', 'Paid On', 'Last Payment Date', 'Sales Order: Last Payment Date', 'Last Payment Received'],
   },
   TASK: {
-    TaskId: ['Task Number', 'Task: Number', 'TaskId', 'Task ID'],
+    TaskId: ['Task Number', 'Task: Number', 'TaskId', 'Task ID', 'TaskIdorTaskNumber'],
     Name: ['Task Name', 'Task: Name'],
-    Type: ['Task Type', 'Task: Type'],
+    Type: ['Task Type', 'Task: Type', 'Type'],
     Status: ['Task Status', 'Task: Status'],
     Start: ['Start Date', 'Task: Start Date', 'StartDate'],
-    InstallStatus: ['Task Installation Status', 'Installation Status', 'Task: Fireplace Installation: Installation Status'],
-    SOId: ['SO_ID', 'Sales Order: SalesOrderId', 'Task: Sales Order: SalesOrderId'],
-    SONumber: ['SO_Number', 'Sales Order: Number', 'Task: Sales Order: Number'],
+    InstallStatus: ['Task Installation Status', 'Installation Status', 'Task: Fireplace Installation: Installation Status', 'FireplaceInstallationInstallationStatus'],
+    SOId: ['SO_ID', 'Sales Order: SalesOrderId', 'Task: Sales Order: SalesOrderId', 'SalesOrderId'],
+    SONumber: ['SO_Number', 'Sales Order: Number', 'Task: Sales Order: Number', 'SalesOrderNumber'],
     CustomerId: ['CustomerId', 'Customer: CustomerId', 'Task: Customer: CustomerId'],
     Customer: ['Customer Name', 'Task: Customer: Name', 'CustomerName'],
-    LocationId: ['LocationId', 'Location: LocationId', 'Task: Location: LocationId'],
+    LocationId: ['LocationId', 'Location: LocationId', 'Task: Location: LocationId', 'LocationLocationId'],
+    // Only read from the all-tasks report (Striven_Tasks_ReportAPI): the day the task was created = the day it was booked
+    Created: ['DateCreated', 'Date Created', 'Task: Date Created', 'Created On', 'CreatedOn'],
     Completed: ['Completion Date', 'Task: Completion Date', 'CompletionDate'],
     AssignedTo: ['Assigned To', 'Task: Assigned To', 'AssignedTo'],
     LastModified: ['Date Last Modified', 'Task: Date Last Modified', 'LastUpdatedDate'],
@@ -1650,7 +1697,7 @@ const BWR_R = {
 };
 
 const BWR_JOB_TASK_COLS = ['TaskId', 'Kind', 'TaskName', 'TaskType', 'Status', 'StartDate', 'CompletedDate', 'InstallResult',
-  'SOId', 'SONumber', 'CustomerId', 'Customer', 'LocationId', 'AssignedTo', 'LastUpdated', 'SyncedAt'];
+  'SOId', 'SONumber', 'CustomerId', 'Customer', 'LocationId', 'AssignedTo', 'LastUpdated', 'SyncedAt', 'CreatedOn'];
 
 /** Reads one row of each report and logs the raw row and which fields were recognised. Writes nothing. */
 function bwrReportProbe() {
@@ -1710,6 +1757,16 @@ function bwrSyncFromReports() {
       const kind = bwrApplyTaskRow_(store, job, r, stamp, unmapped);
       if (kind) kinds[kind] = (kinds[kind] || 0) + 1; else taskSkipped++;
     });
+    // Every task back to 2023, with the day each was created (booked). Optional: a failure here never stops the sync.
+    let allTaskMsg = '';
+    if (PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.tasksAll)) {
+      try {
+        const all = bwrReadReport_(api, BWR_R.PROPS.tasksAll);
+        let n = 0;
+        all.forEach(r => { if (bwrApplyTaskRow_(store, job, r, stamp, unmapped, true)) n++; });
+        allTaskMsg = '; all-tasks report ' + n + ' rows';
+      } catch (e) { allTaskMsg = '; all-tasks report FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    }
 
     // Orders modified inside the window that are no longer in the report were declined, lost, cancelled or deleted:
     // closed here so they stop showing as open quotes or approved jobs. If one comes back, the next sync restores it.
@@ -1742,7 +1799,7 @@ function bwrSyncFromReports() {
         missing.slice(0, 10).map(k => store.orders[k].Number || k).join(', ') : '') +
       (Object.keys(unmapped.so).length ? '; UNMAPPED SO statuses: ' + JSON.stringify(unmapped.so) : '') +
       (Object.keys(unmapped.task).length ? '; UNMAPPED task statuses: ' + JSON.stringify(unmapped.task) : '') +
-      txMsg + ' | API calls ' + api.calls;
+      allTaskMsg + txMsg + ' | API calls ' + api.calls;
 
     try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
     catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
@@ -1963,6 +2020,18 @@ function bwrApplyOrderRow_(store, row, stamp, unmapped) {
   else if (progressed && (!o.ApprovedDate || o.ApprovedSource === 'CREATED')) { o.ApprovedDate = o.DateCreated || ''; o.ApprovedSource = 'CREATED'; }
   else if (!progressed && ['CREATED', 'IN_PROGRESS'].indexOf(o.ApprovedSource) >= 0) { o.ApprovedDate = ''; o.ApprovedSource = ''; }
 
+  // Paid in full = Fully Invoiced and nothing left owing. The report's paid date wins; otherwise the first sync that sees
+  // the balance at 0 dates it. Orders already paid the first time the balance column appears get no date (unknown).
+  const bal = bwrRGet_(idx, F.Balance);
+  if (bal !== undefined) {
+    const first = o.Balance === '' || o.Balance === undefined || o.Balance === null;
+    o.Balance = bwrRMoney_(bal);
+    const paid = o.InvoiceStatusId === BWR.INVOICE_STATUS.FULL && o.Balance <= 0.005;
+    if (!paid) { o.PaidDate = ''; o.PaidSource = ''; }
+    else if (day('PaidOn')) { o.PaidDate = day('PaidOn'); o.PaidSource = 'REPORT'; }
+    else if (!o.PaidSource) { o.PaidDate = first ? '' : bwrToday_(); o.PaidSource = first ? 'BEFORE' : 'SEEN'; }
+  }
+
   o.LastUpdated = day('LastModified') || o.LastUpdated || '';
   o.DetailSyncedAt = stamp;
   o.NeedsDetail = 'REPORT'; // marks rows kept by the report sync
@@ -1975,7 +2044,7 @@ function bwrApplyOrderRow_(store, row, stamp, unmapped) {
  * Applies one Tasks report row. Every task goes to BWR_JOB_TASKS; install tasks linked to an order also go to
  * BWR_TASKS, which the snapshot reads as "the order's install tasks". Returns the task kind, or '' if no task id.
  */
-function bwrApplyTaskRow_(store, job, row, stamp, unmapped) {
+function bwrApplyTaskRow_(store, job, row, stamp, unmapped, withCreated) {
   const F = BWR_R.TASK, idx = bwrRIndex_(row);
   const id = bwrRId_(bwrRGet_(idx, F.TaskId));
   if (!id) return '';
@@ -1988,11 +2057,13 @@ function bwrApplyTaskRow_(store, job, row, stamp, unmapped) {
   const kind = bwrTaskKind_(type, name);
   const start = day('Start'), completed = day('Completed'), installResult = text('InstallStatus');
 
+  const was = job[id] || {};
   job[id] = {
     TaskId: id, Kind: kind, TaskName: name, TaskType: type, Status: status, StartDate: start, CompletedDate: completed,
     InstallResult: installResult, SOId: soId, SONumber: bwrRId_(bwrRGet_(idx, F.SONumber)),
     CustomerId: bwrRId_(bwrRGet_(idx, F.CustomerId)), Customer: text('Customer'), LocationId: bwrRId_(bwrRGet_(idx, F.LocationId)),
-    AssignedTo: text('AssignedTo'), LastUpdated: day('LastModified'), SyncedAt: stamp,
+    AssignedTo: text('AssignedTo'), LastUpdated: day('LastModified') || was.LastUpdated || '', SyncedAt: stamp,
+    CreatedOn: (withCreated && day('Created')) || was.CreatedOn || '',
   };
 
   if (kind !== 'INSTALL' || !soId) {
@@ -2669,7 +2740,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     <div class="rail"><h2>Days from Created to Fully Invoiced</h2>
       <p class="say" id="steps-say"></p>
       <details class="hw"><summary>How this is worked out</summary><p class="how" id="steps-how"></p></details>
-      <div class="key"><span><i style="background:#8FA9C1"></i>First step</span><span><i style="background:#3F678C"></i>Second step</span><span><i style="background:#1F3F5F"></i>Third step</span><span><i class="tick" style="background:var(--brass)"></i>Goal for the whole job</span></div></div>
+      <div class="key"><span><i style="background:linear-gradient(90deg,#B5C8D9,#5F86AA,#1F3F5F)"></i>Steps, first (light) to last (dark)</span><span><i class="tick" style="background:var(--brass)"></i>Goal for the whole job</span></div></div>
     <div id="steps"></div>
   </section>
   <section class="sec" id="s-pipe">
@@ -3532,7 +3603,8 @@ var SNAP = __SNAPSHOT_JSON__;
   }
 
   // ---- Days from Created to Fully Invoiced: one bar per group, its steps add up to the whole job
-  var STEP_COL = ['#8FA9C1', '#3F678C', '#1F3F5F'];
+  var STEP_COL = ['#A9BFD3', '#7E9DBA', '#55799E', '#3A5F84', '#1F3F5F'];
+  function stepCol(i, n) { return STEP_COL[n < 2 ? 4 : Math.round(i * 4 / (n - 1))]; }
   function d1(x) { return (Math.round(x * 10) / 10).toFixed(1); }
   // Rounds the steps to tenths so that they add up to the rounded whole (largest remainder).
   function tenths(parts, whole) {
@@ -3547,6 +3619,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var T = m.timing || { groups: [], leftOut: {} }, g = T.groups;
     var lo = Object.keys(T.leftOut || {}).map(function (k) { return num(T.leftOut[k]) + ' ' + k; });
     $('steps-how').textContent = 'Jobs Fully Invoiced in the last ' + (T.days || 90) + ' days, in one set per SO Type and kind of work. Every step is measured on the same jobs, so the average days of the steps add up to the whole job. ' +
+      'Booked = the day the install, delivery or service task was created in Striven. Paid in full = Fully Invoiced with an open balance of 0. ' +
       'A date earlier than the step before it counts as 0 days. Typical = the median job. % within = jobs that took no longer than the goal.' + (lo.length ? ' Left out: ' + lo.join(', ') + '.' : '');
     if (!g.length) { $('steps-say').textContent = 'No jobs were Fully Invoiced in the last ' + (T.days || 90) + ' days with every date needed.'; $('steps').innerHTML = ''; return; }
     var lead = g.filter(function (x) { return x.kind === 'install'; })[0] || g[0], lr = tenths(lead.steps.map(function (s) { return s.avg; }), lead.whole.avg);
@@ -3579,14 +3652,14 @@ var SNAP = __SNAPSHOT_JSON__;
     } else {
       var x = g.filter(function (y) { return y.key === pick; })[0], r = tenths(x.steps.map(function (st) { return st.avg; }), x.whole.avg), W = x.whole;
       var bar = x.steps.map(function (st, i) {
-        return '<i style="width:' + (100 * st.avg / mx) + '%;background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '" data-tip="' +
+        return '<i style="width:' + (100 * st.avg / mx) + '%;background:' + stepCol(i, x.steps.length) + '" data-tip="' +
           esc(x.label + ', ' + st.label + ': ' + r[i] + ' days on average, typical ' + st.median + (st.goal ? ', goal ' + st.goal + ', ' + Math.round(100 * st.onTime) + '% within' : '')) + '"></i>';
       }).join('') + (W.goal ? '<span class="goal" style="left:' + (100 * W.goal / mx) + '%" data-tip="' + esc('Goal for the whole job: ' + W.goal + ' days') + '"></span>' : '');
       body = '<div class="tg"><div class="tg-top"><div><b class="nm">' + esc(x.label) + '</b><span class="sub">' + num(x.n) + (x.n === 1 ? ' job' : ' jobs') + '</span></div>' +
         '<div class="tot"><b>' + d1(W.avg) + ' days</b><span class="sub">typical ' + W.median + (W.goal ? ' · goal ' + W.goal + ', ' + Math.round(100 * W.onTime) + '% within' : '') + '</span></div></div>' +
         '<div class="tg-bar">' + bar + '</div><ul class="tg-steps">' + x.steps.map(function (st, i) {
           var lt = st.goal && st.avg > st.goal;
-          return '<li><i style="background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '"></i>' + esc(st.label) + ' <b' + (lt ? ' class="late"' : '') + '>' + r[i] + ' days</b>' +
+          return '<li><i style="background:' + stepCol(i, x.steps.length) + '"></i>' + esc(st.label) + ' <b' + (lt ? ' class="late"' : '') + '>' + r[i] + ' days</b>' +
             '<span class="sub">typical ' + st.median + (st.goal ? ' · goal ' + st.goal + ', ' + Math.round(100 * st.onTime) + '% within' : ' · no goal') + '</span></li>';
         }).join('') + '</ul>' +
         (x.goBacks ? '<span class="sub">' + num(x.goBacks.n) + (x.goBacks.n === 1 ? ' job needed a go-back' : ' jobs needed a go-back') + (x.goBacks.avgDays ? ', adding ' + d1(x.goBacks.avgDays) + ' days on average after the work was first Done' : '') + '.</span>' : '') +
