@@ -137,7 +137,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.4 · 2026-12-15';
+const BWR_VERSION = '10.4.1 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -2782,7 +2782,11 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   #units-more td.inm .sub { display: block; }
   .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
   .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
-  .seg button[disabled] { opacity: .45; cursor: not-allowed; } .ubnote { margin: -2px 0 10px; font-size: 12px; } .ubnote:empty { display: none; } .uchg { margin: 2px 0 0; text-align: right; font-size: 11.5px; }
+  .seg button[disabled] { opacity: .45; cursor: not-allowed; }
+  .mgrid th, .mgrid td { white-space: nowrap; } .mgrid .gs { border-left: 1px solid var(--rule); padding-left: 14px; }
+  .mgrid tr.gh th { text-align: center; font-weight: 650; color: var(--ink); border-bottom: 0; padding-bottom: 2px; }
+  .mgrid tr.gh2 th { font-weight: 500; font-size: 11.5px; } .mgrid td.ly { color: var(--ink-3); } .mgrid .mo { min-width: 9ch; }
+  .mgrid tbody tr:first-child td { background: #fff; } .ubnote { margin: -2px 0 10px; font-size: 12px; } .ubnote:empty { display: none; } .uchg { margin: 2px 0 0; text-align: right; font-size: 11.5px; }
   .skuc { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
   .skuc input, .skuc select { font: inherit; font-size: 14px; padding: 7px 10px; border: 1px solid #C9D3D2; border-radius: 6px; background: #fff; color: var(--ink); }
   .skuc input { flex: 1 1 220px; min-width: 0; } .skut { margin: 4px 0 8px; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
@@ -3867,18 +3871,35 @@ var SNAP = __SNAPSHOT_JSON__;
     var tiles = '<div class="qtiles">' + tile('Units, ' + esc(U.year) + ' so far', Y.units, L && L.units, numF) + tile('Average price per unit', Y.asp, L && L.asp, usdF) +
       tile('Cost per unit, at today’s cost', Y.ucost, L && L.ucost, usdF) + tile('Product margin, at today’s cost', Y.gm, L && L.gm, pctF) + '</div>';
     var invRow = (m.monthly || []).filter(function (r) { return r.key === 'invoiced'; })[0];
-    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th>' +
-      '<th class="r" title="Lines of the orders sold that month, before tax">Sales</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th>' +
-      (invRow ? '<th class="r" title="Striven Fully Invoiced SO Total of that month (all orders of this view, with tax)">Fully Invoiced SO Total</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th>' : '') +
-      '<th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
+    // Month by month: column groups (this year, last year, change), last year shown only where the history has it
+    var lyN = invRow ? invRow.ly.filter(function (v) { return v != null; }).length : 0, invLy = invRow && lyN * 2 >= invRow.ly.length;
+    var G = [
+      { h: 'Units', f: function (x) { return x && x.units; }, fmt: num, ly: true },
+      { h: 'Sales, before tax', t: 'Lines of the orders sold that month, before tax', f: function (x) { return x && x.rev; }, fmt: usd, ly: true },
+      invRow && { h: 'Fully Invoiced SO Total', t: 'Striven Fully Invoiced SO Total of that month, with tax, all orders of this view', inv: true, fmt: usd, ly: invLy },
+      { h: 'Price per unit', f: function (x) { return x && x.asp; }, fmt: usdF, ly: true, s: true },
+      { h: 'Product margin', f: function (x) { return x && x.gm; }, fmt: pctF, ly: true, pts: true },
+      { h: 'Discounts', f: function (x) { return x && -x.disc; }, fmt: usd, ly: false, s: true }
+    ].filter(Boolean);
+    var hs = function (g) { return g.s ? ' hide-s' : ''; };
+    var head1 = '<tr class="gh"><th rowspan="2" class="mo">Month</th>' + G.map(function (g) {
+      return '<th class="gs' + hs(g) + '" colspan="' + (g.ly ? 3 : 1) + '"' + (g.t ? ' title="' + esc(g.t) + '"' : '') + '>' + g.h + '</th>';
+    }).join('') + '</tr>';
+    var head2 = '<tr class="gh2">' + G.map(function (g) {
+      return '<th class="r gs' + hs(g) + '">' + (g.ly || g.inv ? 'This year' : '') + '</th>' + (g.ly ? '<th class="r hide-s' + hs(g) + '">Last year</th><th class="r' + hs(g) + '">Change</th>' : '');
+    }).join('') + '</tr>';
+    var cell = function (g, i, c, l) {
+      var a = g.inv ? invRow.series[i] : g.f(c), b = g.inv ? invRow.ly[i] : g.f(l);
+      var ch = a == null || b == null ? '–' : g.pts ? '<span class="' + (a - b > 0.05 ? 'cu' : a - b < -0.05 ? 'cd' : '') + '">' + (a - b > 0.05 ? '+' : a - b < -0.05 ? '−' : '') + Math.abs(a - b).toFixed(1) + ' pts</span>' : chgC(a, b);
+      return '<td class="r gs' + hs(g) + '">' + (g.inv ? '<b>' : '') + (a == null ? '–' : g.fmt(a)) + (g.inv ? '</b>' : '') + '</td>' +
+        (g.ly ? '<td class="r ly hide-s' + hs(g) + '">' + (b == null ? '–' : g.fmt(b)) + '</td><td class="r' + hs(g) + '">' + ch + '</td>' : '');
+    };
+    var moT = '<div class="tw mtable mgrid"><table><thead>' + head1 + head2 + '</thead><tbody>' +
       U.months.slice().reverse().map(function (x, k) {
-        var i = U.months.length - 1 - k, c = x.cur, l = x.ly;
-        return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? num(c.units) : '–') + '</td><td class="r">' + (l ? num(l.units) : '–') + '</td><td class="r">' + (c && l ? chgC(c.units, l.units) : '–') +
-          '</td><td class="r">' + (c ? usd(c.rev) : '–') + '</td><td class="r hide-s">' + (l ? usd(l.rev) : '–') + '</td><td class="r hide-s">' + (c && l ? chgC(c.rev, l.rev) : '–') +
-          (invRow ? '</td><td class="r"><b>' + (invRow.series[i] != null ? usd(invRow.series[i]) : '–') + '</b></td><td class="r hide-s">' + (invRow.ly[i] != null ? usd(invRow.ly[i]) : '–') + '</td><td class="r hide-s">' + (invRow.series[i] != null && invRow.ly[i] != null ? chgC(invRow.series[i], invRow.ly[i]) : '–') : '') +
-          '</td><td class="r hide-s">' + (c ? usdF(c.asp) : '–') + '</td><td class="r hide-s">' + (l ? usdF(l.asp) : '–') + '</td><td class="r hide-s">' + (c && l ? chgC(c.asp, l.asp) : '–') + '</td><td class="r">' + (c ? pctF(c.gm) : '–') + '</td><td class="r hide-s">' + (l ? pctF(l.gm) : '–') +
-          '</td><td class="r hide-s">' + (c ? usd(-c.disc) : '–') + '</td></tr>';
-      }).join('') + '</tbody></table></div>';
+        var i = U.months.length - 1 - k;
+        return '<tr><td class="mo">' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td>' + G.map(function (g) { return cell(g, i, x.cur, x.ly); }).join('') + '</tr>';
+      }).join('') + '</tbody></table></div>' +
+      (invRow && !invLy ? '<p class="sub">Last year’s Fully Invoiced SO Total is not shown: the Hub has invoice dates for ' + (lyN ? 'only ' + lyN + ' of the months a year back' : 'none of the months a year back') + '. It fills in as the history loads.</p>' : '');
     if (DT['units-sku'] === undefined) DT['units-sku'] = true; // the SKU table is the main view: open unless closed by hand
     $('units-more').innerHTML = tiles + fold('units-sku', 'By SKU (Item Number), ' + U.year + ' so far against last year', '<div id="sku-box"></div>') + fold('units-months', 'Month by month, with last year', moT);
     skuTable(U);
