@@ -93,8 +93,10 @@
  * BWR_TARGETS is optional and per year (Store | Year | Annual target | Growth %); an annual target is spread over the
  * months in last year's pattern. Target cards show the year so far once every month of the year has a target.
  *
- * Version 9.2 (2026-12-15) — every section opens on demand: the heading and its one-line answer show, the chart and
- * tables open with a button (remembered on the device; "Show every chart and table" opens all; printing shows all).
+ * Version 9.2/9.3 (2026-12-15) — charts always show; the tables and lists under them fold away (remembered on the
+ * device; "Open all tables" opens every one; printing shows all), and each "how it is worked out" note folds too.
+ * Tighter layout. A sticky bar under the headline holds the store picker (grouped: Company, Showrooms, Service and
+ * online; each with its Approved SO Total, change and a slow/busy dot) and links that jump to each section.
  * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
  * 13-month trend has the same month last year.
  *
@@ -106,7 +108,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.2.0 · 2026-12-15';
+const BWR_VERSION = '9.3.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1973,7 +1975,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   :focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 2px; }
 
   /* ---- Top: verdict and key figures, on iron */
-  .hero { background: var(--iron); color: #fff; padding: 26px 0 0; }
+  .hero { background: var(--iron); color: #fff; padding: 16px 0 0; }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
   .brand { display: flex; align-items: baseline; gap: 14px; }
   .brand b { font-size: 15px; font-weight: 650; letter-spacing: .01em; }
@@ -1985,25 +1987,25 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     background-position: calc(100% - 19px) 52%, calc(100% - 14px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
   .picker select:hover { border-color: var(--brass-hi); }
   .picker select option { color: #000; background: #fff; }
-  .period { margin: 46px 0 10px; color: #9FB0B8; font-size: 15px; }
-  h1 { margin: 0; max-width: 18ch; font-weight: 720; font-size: clamp(40px, 6vw, 72px); line-height: .98;
+  .period { margin: 22px 0 6px; color: #9FB0B8; font-size: 15px; }
+  h1 { margin: 0; max-width: 42ch; font-weight: 720; font-size: clamp(28px, 3.6vw, 44px); line-height: 1.02;
     font-variation-settings: "wdth" 72; letter-spacing: -.005em; }
   h1 .tone { display: inline-block; width: .34em; height: .34em; border-radius: 50%; margin-left: .18em; vertical-align: .12em; background: var(--steel); }
   h1 .tone.slow { background: var(--bad-hi); } h1 .tone.busy { background: var(--good-hi); }
-  .lede { margin: 20px 0 0; max-width: 66ch; font-size: 19px; line-height: 1.5; color: #D3DCE0; }
-  .figs { display: grid; grid-template-columns: repeat(6, 1fr); margin-top: 48px; border-top: 1px solid var(--iron-line); }
+  .lede { margin: 10px 0 0; max-width: 80ch; font-size: 16.5px; line-height: 1.5; color: #D3DCE0; }
+  .figs { display: grid; grid-template-columns: repeat(6, 1fr); margin-top: 22px; border-top: 1px solid var(--iron-line); }
   .figs.n4 { grid-template-columns: repeat(4, 1fr); }
-  .fig { padding: 20px 22px 24px 0; margin-right: 22px; border-right: 1px solid var(--iron-line); min-width: 0; }
+  .fig { padding: 14px 18px 14px 0; margin-right: 22px; border-right: 1px solid var(--iron-line); min-width: 0; }
   .fig:last-child { border-right: 0; margin-right: 0; }
   .fig .lab { font-size: 13.5px; color: #A9B8BF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .fig .val { font-size: 40px; line-height: 1.05; margin: 8px 0 6px; font-weight: 560; font-variation-settings: "wdth" 108;
+  .fig .val { font-size: 32px; line-height: 1.05; margin: 6px 0 4px; font-weight: 560; font-variation-settings: "wdth" 108;
     font-feature-settings: var(--mono-num); letter-spacing: -.01em; }
-  .fig .chg { font-size: 13.5px; color: #A9B8BF; min-height: 2.9em; font-feature-settings: var(--mono-num); }
+  .fig .chg { font-size: 13px; color: #A9B8BF; min-height: 0; font-feature-settings: var(--mono-num); }
   .fig .chg b { font-weight: 650; color: #E7EDF0; }
   .fig .chg b.up { color: var(--good-hi); } .fig .chg b.down { color: var(--bad-hi); }
-  .fig svg { display: block; width: 100%; height: 44px; margin: 14px 0 10px; overflow: visible; }
-  .fig .norm { min-height: 3.2em; }
-  .fignote { margin: 0; padding: 0 0 22px; font-size: 12.5px; color: #8FA0A8; }
+  .fig svg { display: block; width: 100%; height: 34px; margin: 8px 0 6px; overflow: visible; }
+  .fig .norm { min-height: 0; }
+  .fignote { margin: 0; padding: 0 0 14px; font-size: 12.5px; color: #8FA0A8; }
   .fig .norm { font-size: 12.5px; color: #8FA0A8; font-feature-settings: var(--mono-num); }
   .flag { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 650; padding: 2px 8px 2px 6px;
     border-radius: 999px; margin-bottom: 6px; }
@@ -2012,15 +2014,15 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .flag.neutral { background: rgba(255,255,255,.08); color: #C9D3D8; }
 
   /* ---- Sections: a title rail on the left, the evidence on the right */
-  main { padding: 8px 0 60px; }
-  .sec { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 48px; padding: 44px 0; border-top: 1px solid var(--rule); }
+  main { padding: 0 0 40px; }
+  .sec { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 32px; padding: 26px 0; scroll-margin-top: 64px; border-top: 1px solid var(--rule); }
   .sec:first-child { border-top: 0; }
-  .rail h2 { margin: 0 0 10px; font-size: 24px; line-height: 1.15; font-weight: 680; font-variation-settings: "wdth" 84; }
+  .rail h2 { margin: 0 0 8px; font-size: 20px; line-height: 1.15; font-weight: 680; font-variation-settings: "wdth" 84; }
   .rail p { margin: 0; color: var(--ink-2); font-size: 14.5px; max-width: 34ch; }
-  .rail .key { margin-top: 16px; display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
+  .rail .key { margin-top: 12px; display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
   .rail .key i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: -1px; }
   .rail .key i.tick { width: 3px; height: 14px; margin: 0 13px 0 6px; vertical-align: -3px; }
-  .rail .say { margin: 0 0 12px; color: var(--ink); font-size: 16px; line-height: 1.5; max-width: 36ch; }
+  .rail .say { margin: 0 0 8px; color: var(--ink); font-size: 15px; line-height: 1.5; max-width: 36ch; }
   .rail .how { margin: 0; color: var(--ink-3); font-size: 13.5px; max-width: 36ch; }
   .fig .unit { font-size: 12.5px; color: #A9B8BF; margin: -2px 0 6px; }
   .fig .split { display: grid; gap: 2px; font-size: 12.5px; color: #A9B8BF; margin: 0 0 8px; font-feature-settings: var(--mono-num); }
@@ -2037,7 +2039,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .types th.chg, .types td.chg { padding-left: 28px; }
   .fig .norm .flag { margin: 0 6px 6px 0; }
   .figs.n5 { grid-template-columns: repeat(5, 1fr); }
-  .brk { grid-template-columns: 150px 1fr 190px; }
+  .row.brk { grid-template-columns: 150px minmax(0, 1fr) 260px; }
   .pair { display: grid; gap: 4px; }
   .ln { display: flex; align-items: center; gap: 10px; height: 16px; }
   .ln i { display: block; height: 12px; border-radius: 0 3px 3px 0; min-width: 2px; }
@@ -2045,7 +2047,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .ln span { font-size: 13.5px; font-weight: 620; font-feature-settings: var(--mono-num); white-space: nowrap; }
   .ln span.dim { font-weight: 400; color: var(--ink-3); }
   .note { color: var(--ink-2); font-size: 14.5px; }
-  .plot { background: var(--slab); border-radius: 10px; padding: 26px 28px; }
+  .plot { background: var(--slab); border-radius: 10px; padding: 18px 22px; }
   .rail, .plot, .sec > * { min-width: 0; }
 
   /* waterfall */
@@ -2055,7 +2057,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
   /* store / rep rows */
   .rows { display: grid; gap: 2px; }
-  .row { display: grid; grid-template-columns: 150px 1fr 120px 130px; align-items: center; gap: 22px; padding: 11px 0;
+  .row { display: grid; grid-template-columns: 150px 1fr 120px 130px; align-items: center; gap: 22px; padding: 7px 0;
     border-bottom: 1px solid #E1E6E5; }
   .row:last-child { border-bottom: 0; }
   .row .nm { font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2068,7 +2070,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .num b { display: block; font-size: 16px; font-weight: 620; }
   .num small, .sub { display: block; font-size: 12.5px; color: var(--ink-3); }
   .num small.up { color: var(--good); } .num small.down { color: var(--bad); }
-  .q { font-feature-settings: var(--mono-num); font-size: 14px; }
+  .q { font-feature-settings: var(--mono-num); font-size: 14px; display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: baseline; }
+  .q .qn { grid-row: 1; grid-column: 1; } .q > .sub { grid-row: 1; grid-column: 2; text-align: right; margin: 0; font-size: 12.5px; } .q .rd { grid-row: 2; grid-column: 1 / -1; }
   .q .sub.low { color: var(--bad); font-weight: 600; } .q .sub.high { color: var(--good); font-weight: 600; }
   .others { margin-top: 18px; font-size: 14px; color: var(--ink-2); }
 
@@ -2167,16 +2170,16 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .mtable td.up { color: var(--good); } .mtable td.down { color: var(--bad); }
 
   /* days from Created to Fully Invoiced */
-  .tg { padding: 16px 0 18px; border-bottom: 1px solid #E1E6E5; }
+  .tg { padding: 10px 0 12px; border-bottom: 1px solid #E1E6E5; }
   .tg:last-child { border-bottom: 0; }
   .tg-top { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: baseline; }
   .tg-top b.nm { font-size: 15px; font-weight: 650; }
   .tg-top .tot { text-align: right; font-feature-settings: var(--mono-num); }
   .tg-top .tot b { font-size: 20px; font-weight: 640; }
-  .tg-bar { position: relative; display: flex; height: 22px; margin: 10px 0 8px; }
+  .tg-bar { position: relative; display: flex; height: 18px; margin: 6px 0 6px; }
   .tg-bar i { display: block; height: 100%; min-width: 2px; border-right: 2px solid var(--slab); }
   .tg-bar i:first-child { border-radius: 4px 0 0 4px; } .tg-bar i:last-of-type { border-radius: 0 4px 4px 0; border-right: 0; }
-  .tg-bar .goal { position: absolute; top: -4px; width: 2px; height: 30px; background: var(--brass); }
+  .tg-bar .goal { position: absolute; top: -4px; width: 2px; height: 26px; background: var(--brass); }
   .tg-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 18px; font-size: 13px; color: var(--ink-2); }
   .tg-steps li { font-feature-settings: var(--mono-num); }
   .tg-steps li b { color: var(--ink); }
@@ -2225,8 +2228,9 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     .tgrid { grid-template-columns: repeat(2, 1fr); }
     .tg-steps { grid-template-columns: 1fr; }
     .period { margin-top: 30px; } .figs { margin-top: 32px; }
-    .sec { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 34px 0; }
+    .sec { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 22px 0; }
     .row { grid-template-columns: 110px 1fr 96px; }
+    .row.brk { grid-template-columns: 110px minmax(0, 1fr); gap: 4px 14px; } .row.brk .q { grid-column: 1 / -1; }
     .row .q { display: none; }
     .steps .row { grid-template-columns: 1fr 110px; } .steps .track { grid-column: 1 / -1; grid-row: 2; }
     td.v { width: auto; } .vbar i { display: none; } .hide-s { display: none; }
@@ -2253,27 +2257,62 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     .fig:nth-child(n+3) { border-top: 1px solid var(--iron-line); }
     .fig .val { font-size: 32px; }
   }
-  /* Sections open on demand: shut = the heading and the one-line answer only */
-  .opener { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; padding: 8px 14px; min-height: 38px; border: 1px solid var(--rule);
-    border-radius: 8px; background: var(--slab); color: var(--ink); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
-  .opener:hover { border-color: var(--ink-3); }
-  .opener::after { content: ""; width: 7px; height: 7px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg) translateY(-2px); transition: transform .15s; }
-  .opener[aria-expanded="true"]::after { transform: rotate(-135deg) translate(-2px, 0); }
-  .sec.shut { padding: 30px 0; }
-  .sec.shut > :not(.rail) { display: none; }
-  .sec.shut .rail { grid-column: 1 / -1; }
-  .sec.shut .rail .how, .sec.shut .rail .key { display: none; }
-  .sec.shut .rail .say { max-width: 75ch; margin-bottom: 0; }
-  .openall { display: flex; justify-content: flex-end; padding: 18px 0 0; }
-  .openall .opener { margin: 0; }
   details.dt { margin-top: 14px; }
   details.dt > summary { display: inline-flex; cursor: pointer; font-size: 14px; font-weight: 600; color: var(--ink-2); padding: 6px 0; list-style: none; }
   details.dt > summary::-webkit-details-marker { display: none; }
   details.dt > summary::before { content: "+"; display: inline-block; width: 18px; font-weight: 700; }
   details.dt[open] > summary::before { content: "−"; }
+  /* Sticky bar: store picker, jump to a section, open every table */
+  .jump { position: sticky; top: 0; z-index: 20; background: rgba(232,236,235,.95); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-bottom: 1px solid var(--rule); }
+  .jump-in { display: flex; align-items: center; gap: 14px; min-height: 56px; }
+  .vp { position: relative; flex: none; }
+  .vp-btn { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px; border-radius: 8px; border: 0; background: var(--iron); color: #fff; font: inherit; font-size: 14.5px; cursor: pointer; }
+  .vp-btn .vp-k { color: #9FB0B8; font-size: 12.5px; }
+  .vp-btn::after { content: ""; width: 7px; height: 7px; margin-left: 4px; border-right: 2px solid var(--brass-hi); border-bottom: 2px solid var(--brass-hi); transform: rotate(45deg) translateY(-2px); transition: transform .15s; }
+  .vp-btn[aria-expanded="true"]::after { transform: rotate(-135deg) translate(-2px, 0); }
+  .vp-panel { position: absolute; top: calc(100% + 8px); left: 0; width: min(620px, calc(100vw - 32px)); max-height: 70vh; overflow: auto; background: #fff; border-radius: 12px;
+    box-shadow: 0 16px 48px rgba(16,24,28,.22); padding: 16px; z-index: 30; }
+  .vp-g + .vp-g { margin-top: 14px; }
+  .vp-g h4 { margin: 0 0 8px; font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .07em; color: var(--ink-3); }
+  .vp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .vp-opt { position: relative; text-align: left; border: 1px solid var(--rule); background: var(--slab); color: var(--ink); border-radius: 9px; padding: 9px 12px; cursor: pointer; font: inherit; }
+  .vp-opt:hover, .vp-opt:focus-visible { border-color: var(--ink-3); }
+  .vp-opt[aria-pressed="true"] { border-color: var(--iron); background: var(--iron); color: #fff; }
+  .vp-opt .nm { display: block; font-weight: 640; font-size: 14.5px; padding-right: 14px; }
+  .vp-opt .fg { display: block; margin-top: 2px; font-size: 12.5px; color: var(--ink-3); font-feature-settings: var(--mono-num); }
+  .vp-opt[aria-pressed="true"] .fg { color: #C6D0D4; }
+  .vp-opt .fg .up { color: var(--good); } .vp-opt .fg .down { color: var(--bad); }
+  .vp-opt[aria-pressed="true"] .fg .up { color: var(--good-hi); } .vp-opt[aria-pressed="true"] .fg .down { color: var(--bad-hi); }
+  .vp-opt .dot { position: absolute; top: 12px; right: 11px; width: 8px; height: 8px; border-radius: 50%; }
+  .vp-opt .dot.slow { background: var(--bad); } .vp-opt .dot.busy { background: var(--good); }
+  .links { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; }
+  .links::-webkit-scrollbar { display: none; }
+  .links a { white-space: nowrap; padding: 8px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; font-size: 13.5px; font-weight: 560; }
+  .links a:hover { color: var(--ink); background: rgba(255,255,255,.6); }
+  .links a.on { color: var(--ink); background: var(--slab); box-shadow: inset 0 -2px 0 var(--iron); }
+  .dtall { flex: none; height: 34px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 8px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .dtall:hover { border-color: var(--ink-3); color: var(--ink); }
+  /* Folded tables and notes */
+  details.dt { margin-top: 12px; border-top: 1px solid var(--rule); }
+  details.dt > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 10px 0 4px; font-size: 13.5px; font-weight: 620; color: var(--ink-2); list-style: none; }
+  details.dt > summary:hover { color: var(--ink); }
+  details.dt > summary::-webkit-details-marker, details.hw > summary::-webkit-details-marker { display: none; }
+  details.dt > summary::before { content: "+"; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; background: var(--slab); border: 1px solid var(--rule); font-weight: 700; font-size: 13px; line-height: 1; }
+  details.dt[open] > summary::before { content: "−"; }
+  details.hw { margin-top: 2px; }
+  details.hw > summary { display: inline-block; cursor: pointer; font-size: 12.5px; color: var(--ink-3); list-style: none; text-decoration: underline dotted; text-underline-offset: 3px; }
+  details.hw > summary:hover { color: var(--ink-2); }
+  details.hw[open] > summary { margin-bottom: 6px; }
+  @media (max-width: 860px) {
+    .jump-in { flex-wrap: wrap; gap: 4px 8px; padding: 8px 0 4px; min-height: 0; }
+    .vp { flex: 1 1 100%; } .vp-btn { width: 100%; justify-content: space-between; } .vp-btn b { margin-right: auto; }
+    .vp-panel { position: fixed; left: 12px; right: 12px; top: 64px; width: auto; max-height: calc(100vh - 80px); }
+    .vp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dtall { display: none; }
+    .sec { scroll-margin-top: 104px; }
+  }
   @media print {
-    .sec.shut > :not(.rail) { display: block !important; } .sec.shut .rail .how, .sec.shut .rail .key { display: block !important; }
-    .opener, .openall { display: none !important; }
+    .jump, .dtall { display: none !important; } details.dt > *, details.hw > * { display: block !important; }
     body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .picker, .chips, .more, .tabs, .seg { display: none; } .sec { break-inside: avoid; }
   }
@@ -2284,7 +2323,6 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   <div class="wrap">
     <div class="bar">
       <div class="brand"><b>Classic Fireplace &amp; BBQ Store</b><span>Sales Snapshot</span></div>
-      <label class="picker">Showing <select id="view" aria-label="Store or team"></select></label>
     </div>
     <p class="period" id="period"></p>
     <h1 id="title"></h1>
@@ -2293,13 +2331,23 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     <p class="fignote" id="fignote"></p>
   </div>
 </header>
+<nav class="jump" aria-label="Store and sections">
+  <div class="wrap jump-in">
+    <div class="vp">
+      <button class="vp-btn" id="vp-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="vp-panel"><span class="vp-k">Showing</span><b id="vp-name"></b></button>
+      <div class="vp-panel" id="vp-panel" role="dialog" aria-label="Choose a store or team" hidden></div>
+      <select id="view" aria-label="Store or team" hidden></select>
+    </div>
+    <div class="links" id="jump-links"></div>
+    <button class="dtall" id="dt-all" type="button">Open all tables</button>
+  </div>
+</nav>
 
 <main class="wrap">
-  <div class="openall"><button class="opener" id="open-all" aria-expanded="false">Show every chart and table</button></div>
   <section class="sec" id="s-trend">
     <div class="rail"><h2 id="trend-title">The last 6 months</h2>
       <p class="say" id="trend-say"></p>
-      <p class="how" id="trend-how"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="trend-how"></p></details>
       <div class="key" id="trend-key"></div></div>
     <div><div class="seg" id="trend-mode" role="group" aria-label="Period"></div>
       <div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div><div id="trend-table"></div></div>
@@ -2307,21 +2355,21 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   <section class="sec" id="s-types">
     <div class="rail"><h2>Sales orders created, by SO Type</h2>
       <p class="say" id="types-say"></p>
-      <p class="how">Every sales order created in Striven, by its SO Type: quotes, Service Work Orders and online orders alike. One column per two weeks; the table compares these two weeks with the two before.</p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how">Every sales order created in Striven, by its SO Type: quotes, Service Work Orders and online orders alike. One column per two weeks; the table compares these two weeks with the two before.</p></details>
       <div class="key" id="types-key"></div></div>
     <div class="plot tc types" id="types"></div>
   </section>
   <section class="sec" id="s-targets">
     <div class="rail"><h2 id="targets-title">Store targets</h2>
       <p class="say" id="targets-say"></p>
-      <p class="how" id="targets-how"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="targets-how"></p></details>
       <div class="key"><span><i style="background:var(--bar)"></i>Approved SO Total, month to date</span><span><i class="tick" style="background:var(--brass)"></i>Target, spread evenly over the month</span><span><i style="background:repeating-linear-gradient(90deg,var(--ink-3) 0 3px,transparent 3px 6px)"></i>Projected at this month's pace</span></div></div>
     <div id="targets"></div>
   </section>
   <section class="sec" id="s-bridge">
     <div class="rail"><h2>What changed the Approved SO Total</h2>
       <p class="say" id="bridge-say"></p>
-      <p class="how">Approved SO Total = Orders Approved × the Average Approved SO. The middle bars show how much each of the two changed the total.</p></div>
+      <details class="hw"><summary>How this is worked out</summary><p class="how">Approved SO Total = Orders Approved × the Average Approved SO. The middle bars show how much each of the two changed the total.</p></details></div>
     <div id="bridge"></div>
   </section>
   <section class="sec" id="s-break">
@@ -2334,20 +2382,20 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   <section class="sec" id="s-steps">
     <div class="rail"><h2>Days from Created to Fully Invoiced</h2>
       <p class="say" id="steps-say"></p>
-      <p class="how" id="steps-how"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="steps-how"></p></details>
       <div class="key"><span><i style="background:#8FA9C1"></i>First step</span><span><i style="background:#3F678C"></i>Second step</span><span><i style="background:#1F3F5F"></i>Third step</span><span><i class="tick" style="background:var(--brass)"></i>Goal for the whole job</span></div></div>
     <div id="steps"></div>
   </section>
   <section class="sec" id="s-pipe">
     <div class="rail"><h2>Open sales orders, by status and age</h2>
       <p class="say" id="pipe-say"></p>
-      <p class="how" id="pipe-how"></p></div>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="pipe-how"></p></details></div>
     <div class="plot" id="pipe"></div>
   </section>
   <section class="sec" id="s-chase">
     <div class="rail"><h2>Sales orders to follow up</h2>
       <p class="say" id="chase-say"></p>
-      <p class="how" id="chase-how">The chart shows how long each kind has been waiting. Tap a row or a button to list one kind; the table is biggest SO Total first.</p></div>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="chase-how">The chart shows how long each kind has been waiting. Tap a row or a button to list one kind; the table is biggest SO Total first.</p></details></div>
     <div id="chase"></div>
   </section>
   <footer>
@@ -2492,7 +2540,18 @@ var SNAP = __SNAPSHOT_JSON__;
   }
 
   // ---- The last 6 months: one measure at a time, a column per two weeks
-  var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks', trendTableOpen = false;
+  // ---- Tables and lists under the charts fold away; what is open is remembered on this device
+  var DT = {}, DT_KEY = 'bwr-open-tables';
+  try { DT = JSON.parse(localStorage.getItem(DT_KEY) || '{}') || {}; } catch (e) { /* storage blocked */ }
+  function fold(key, label, html) {
+    return '<details class="dt" data-k="' + key + '"' + (DT[key] ? ' open' : '') + '><summary>' + esc(label) + '</summary><div class="dt-in">' + html + '</div></details>';
+  }
+  function saveDT() { try { localStorage.setItem(DT_KEY, JSON.stringify(DT)); } catch (e) { /* storage blocked */ } }
+  document.addEventListener('toggle', function (e) {
+    var d = e.target;
+    if (d && d.classList && d.classList.contains('dt')) { DT[d.getAttribute('data-k')] = d.open; saveDT(); syncDtAll(); }
+  }, true);
+  var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks';
   window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
@@ -2529,7 +2588,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var s = f.series, n = s.length, L = n - 1, ok = s.filter(function (x) { return x != null; });
     var top = Math.max.apply(null, ok.concat(f.hi != null ? [f.hi] : []).concat([f.f === 'pct' ? .1 : 1]));
     var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
-    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520, H = narrow ? 240 : 300, ml = narrow ? 44 : 52, mr = 8, mt = 26, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
+    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520, H = narrow ? 210 : 250, ml = narrow ? 44 : 52, mr = 8, mt = 26, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; };
     var slot = pw / n, bw = Math.min(40, slot * .62);
     var X = function (i) { return ml + slot * i + slot / 2; };
@@ -2610,7 +2669,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var top = Math.max.apply(null, vals.concat([f.f === 'pct' ? .1 : 1]));
     var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
     var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560,
-      H = narrow ? 250 : 310, ml = narrow ? 46 : 54, mr = 8, mt = 30, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
+      H = narrow ? 220 : 260, ml = narrow ? 46 : 54, mr = 8, mt = 30, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(44, slot * .62);
     var X = function (i) { return ml + slot * i + slot / 2; };
     var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(f.label + ', last 13 months') + '">';
@@ -2659,9 +2718,8 @@ var SNAP = __SNAPSHOT_JSON__;
         '<td class="r ' + (c ? (c.d > 0 ? 'up' : c.d < 0 ? 'down' : '') : '') + '">' + (c ? arrow(c.d) + esc(c.t) : '') + '</td>' +
         (tg ? '<td class="r">' + (tg[i] != null ? fmt(tg[i], f.f) + '<span class="sub">' + Math.round(100 * (s[i] || 0) / tg[i]) + '% of target</span>' : '') + '</td>' : '') + '</tr>';
     }).reverse().join('');
-    $('trend-table').innerHTML = '<details class="dt" id="trend-dt"' + (trendTableOpen ? ' open' : '') + '><summary>Month by month, against the same month last year</summary><div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
-      (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div></details>';
-    $('trend-dt').addEventListener('toggle', function () { trendTableOpen = this.open; });
+    $('trend-table').innerHTML = fold('trend', 'Month by month, against the same month last year', '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
+      (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div>');
   }
 
   // ---- Orders created by type: stacked columns over 6 months, then a table for these two weeks
@@ -2685,7 +2743,7 @@ var SNAP = __SNAPSHOT_JSON__;
 
     var tk = ticks(Math.max.apply(null, tot.concat([1]))), ymax = tk[tk.length - 1];
     var W = Math.max(300, Math.min(900, $('types').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520,
-      H = narrow ? 220 : 260, ml = narrow ? 40 : 48, mr = 8, mt = 24, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
+      H = narrow ? 190 : 220, ml = narrow ? 40 : 48, mr = 8, mt = 24, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(40, slot * .62);
     var X = function (k) { return ml + slot * k + slot / 2; };
     var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc('Orders created by type, last 6 months. ' + say) + '">';
@@ -2721,8 +2779,8 @@ var SNAP = __SNAPSHOT_JSON__;
     var dt = cur - prev;
     rows += '<tr class="tot"><td>All types</td><td class="r">' + num(cur) + '</td><td class="r hide-s">' + num(prev) + '</td><td class="chg ' + (dt > 0 ? 'up' : dt < 0 ? 'down' : '') + '">' +
       (dt ? arrow(Math.sign(dt)) + num(Math.abs(dt)) : 'same') + '</td><td class="r hide-s">' + usd(t.reduce(function (s, x) { return s + x.usd; }, 0)) + '</td></tr>';
-    $('types').innerHTML = out + '<div class="tw"><table><thead><tr><th>SO Type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
-      '<th class="r hide-s">SO Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    $('types').innerHTML = out + fold('types', 'Table: these two weeks against the two before', '<div class="tw"><table><thead><tr><th>SO Type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
+      '<th class="r hide-s">SO Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>');
   }
 
   // ---- Open sales orders: by status, then by age (every open order, from SNAP.open), split by status, store or SO Type
@@ -2823,7 +2881,7 @@ var SNAP = __SNAPSHOT_JSON__;
             '<td class="r">' + usd(o[O.usd]) + '</td></tr>';
         }).join('') + '</tbody></table>' + (pick.length > shown.length ? '<button class="more" id="pipe-more">Show all ' + num(pick.length) + '</button>' : '') + '</div>';
     }
-    $('pipe').innerHTML = bar + cards + mx + olist;
+    $('pipe').innerHTML = bar + cards + fold('pipe', 'Table: open orders by age (under 30 to 180+ days)', mx + olist);
     Array.prototype.forEach.call(document.querySelectorAll('#pipe .split-by button'), function (b) {
       b.addEventListener('click', function () { pipeState = { by: b.getAttribute('data-b'), cell: null, all: false }; pipe(m); });
     });
@@ -3072,11 +3130,13 @@ var SNAP = __SNAPSHOT_JSON__;
     var hidden = rows.length - shown.length, beyond = (chaseState.reason ? (c.groups.filter(function (g) { return g.key === chaseState.reason; })[0] || {}).n : c.n) - rows.length;
     var more = hidden > 0 ? '<button class="more" id="more">Show all ' + num(rows.length) + '</button>' : '';
     if (beyond > 0 && (chaseState.all || hidden <= 0)) more += '<p class="sub">The ' + num(beyond) + ' smallest are not listed.</p>';
-    $('chase').innerHTML = aging(m) + chips + table + more;
+    $('chase').innerHTML = aging(m) + fold('chase', 'List: ' + num(c.n) + ' sales orders to follow up, biggest first', chips + table + more);
     Array.prototype.forEach.call(document.querySelectorAll('#chase .chip, #chase .ag-row'), function (b) {
       b.addEventListener('click', function () {
         var r = b.getAttribute('data-r') || null;
-        chaseState.reason = b.classList.contains('ag-row') && chaseState.reason === r ? null : r; chaseState.all = false; chase(m);
+        chaseState.reason = b.classList.contains('ag-row') && chaseState.reason === r ? null : r; chaseState.all = false;
+        if (b.classList.contains('ag-row')) DT.chase = true; // picking a row in the chart opens its list
+        chase(m);
       });
     });
     if ($('more')) $('more').addEventListener('click', function () { chaseState.all = true; chase(m); });
@@ -3094,7 +3154,7 @@ var SNAP = __SNAPSHOT_JSON__;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
     figures(m); trend(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
-    if (typeof syncAll === 'function') syncAll();
+    buildJump();
   }
   var sel = $('view');
   sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
@@ -3106,43 +3166,85 @@ var SNAP = __SNAPSHOT_JSON__;
   if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Tap a customer or SO number to open it in Striven.';
   $('stamp').textContent = 'Updated ' + SNAP.updated + '. Version ' + SNAP.version + '.';
 
-  // ---- Sections open on demand. What was opened is remembered on this device.
-  var OPEN_KEY = 'bwr-open-sections', opened = {};
-  try { (JSON.parse(localStorage.getItem(OPEN_KEY) || '[]') || []).forEach(function (id) { opened[id] = true; }); } catch (e) { /* storage blocked */ }
-  var SECS = Array.prototype.slice.call(document.querySelectorAll('main .sec'));
-  function saveOpen() { try { localStorage.setItem(OPEN_KEY, JSON.stringify(Object.keys(opened).filter(function (k) { return opened[k]; }))); } catch (e) { /* storage blocked */ } }
-  function setOpen(sec, on, quiet) {
-    sec.classList.toggle('shut', !on);
-    var b = sec.querySelector('.opener');
-    b.setAttribute('aria-expanded', on); b.textContent = on ? 'Hide the chart and numbers' : 'Show the chart and numbers';
-    opened[sec.id] = on;
-    // Charts sized to their box are drawn again once the box is visible.
-    if (on && !quiet && trendModel) { if (sec.id === 's-trend') trend(trendModel); if (sec.id === 's-types') types(trendModel); }
+  // ---- Store picker: grouped, each with its Approved SO Total and change, and a dot for a slow or busy two weeks
+  var vpBtn = $('vp-btn'), vpPanel = $('vp-panel');
+  function groupOf(name) {
+    var m = SNAP.models[name] || {};
+    if (m.kind === 'whole' || (m.kind === 'sales' && m.openFilter && !m.openFilter.store)) return 'Company';
+    return m.kind === 'sales' ? 'Showrooms' : 'Service and online';
   }
-  function syncAll() {
-    var vis = SECS.filter(function (x) { return x.style.display !== 'none'; }), all = vis.length && vis.every(function (x) { return !x.classList.contains('shut'); });
-    $('open-all').setAttribute('aria-expanded', all); $('open-all').textContent = all ? 'Hide every chart and table' : 'Show every chart and table';
+  function vpOption(name) {
+    var m = SNAP.models[name], f = ((m && m.figures) || []).filter(function (x) { return x.key === (m.kind === 'online' ? 'online' : 'approved'); })[0];
+    var fg = '';
+    if (f && f.value != null) {
+      var d = f.prev ? Math.round(100 * (f.value - f.prev) / f.prev) : null;
+      fg = usd(f.value) + ' approved' + (d ? ' <span class="' + (d > 0 ? 'up' : 'down') + '">' + (d > 0 ? '▲' : '▼') + Math.abs(d) + '%</span>' : '');
+    }
+    var tone = m && m.headline ? (m.headline.slow === -1 ? 'slow' : m.headline.slow === 1 ? 'busy' : '') : '';
+    return '<button class="vp-opt" type="button" data-v="' + esc(name) + '" aria-pressed="' + (sel.value === name) + '">' +
+      (tone ? '<i class="dot ' + tone + '" title="' + (tone === 'slow' ? 'Slow two weeks' : 'Busy two weeks') + '"></i>' : '') +
+      '<span class="nm">' + esc(name) + '</span><span class="fg">' + fg + '</span></button>';
   }
-  SECS.forEach(function (sec) {
-    var b = document.createElement('button');
-    b.className = 'opener'; b.type = 'button'; b.setAttribute('aria-controls', sec.id);
-    sec.querySelector('.rail').appendChild(b);
-    b.addEventListener('click', function () { setOpen(sec, sec.classList.contains('shut')); saveOpen(); syncAll(); });
-    setOpen(sec, !!opened[sec.id], true);
+  function vpFill() {
+    var groups = {}, order = [];
+    SNAP.views.forEach(function (v) { var g = groupOf(v); if (!groups[g]) { groups[g] = []; order.push(g); } groups[g].push(v); });
+    vpPanel.innerHTML = order.map(function (g) {
+      return '<div class="vp-g"><h4>' + esc(g) + '</h4><div class="vp-grid">' + groups[g].map(vpOption).join('') + '</div></div>';
+    }).join('') + '<p class="sub" style="margin:12px 0 0">Approved SO Total these two weeks, against the two before. A red dot = fewer new quotes than normal, green = more.</p>';
+    Array.prototype.forEach.call(vpPanel.querySelectorAll('.vp-opt'), function (b) {
+      b.addEventListener('click', function () { vpClose(); if (sel.value !== b.getAttribute('data-v')) { sel.value = b.getAttribute('data-v'); sel.dispatchEvent(new Event('change')); } });
+    });
+  }
+  function vpOpen() { vpFill(); vpPanel.hidden = false; vpBtn.setAttribute('aria-expanded', 'true'); var c = vpPanel.querySelector('[aria-pressed="true"]') || vpPanel.querySelector('.vp-opt'); if (c) c.focus(); }
+  function vpClose(focus) { if (vpPanel.hidden) return; vpPanel.hidden = true; vpBtn.setAttribute('aria-expanded', 'false'); if (focus) vpBtn.focus(); }
+  vpBtn.addEventListener('click', function () { if (vpPanel.hidden) vpOpen(); else vpClose(); });
+  document.addEventListener('click', function (e) { if (!vpPanel.hidden && !vpPanel.contains(e.target) && !vpBtn.contains(e.target)) vpClose(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
+
+  // ---- Jump to a section; the one on screen is marked
+  var JUMP = { 's-trend': 'Trend', 's-types': 'By SO Type', 's-targets': 'Targets', 's-bridge': 'What changed', 's-break': 'By store',
+    's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
+  function buildJump() {
+    $('vp-name').textContent = sel.value;
+    var bt = $('break-title') && $('break-title').textContent;
+    $('jump-links').innerHTML = Object.keys(JUMP).filter(function (id) { return $(id) && $(id).style.display !== 'none'; }).map(function (id) {
+      var label = id === 's-break' && bt ? (/sales rep/i.test(bt) ? 'By Sales Rep' : 'By store') : JUMP[id];
+      return '<a href="#' + id + '" data-s="' + id + '">' + label + '</a>';
+    }).join('');
+    syncDtAll(); markJump();
+  }
+  function markJump() {
+    var best = null;
+    var vis = Object.keys(JUMP).filter(function (id) { var el = $(id); return el && el.style.display !== 'none'; });
+    vis.forEach(function (id) { if ($(id).getBoundingClientRect().top < 140) best = id; });
+    // At the foot of the page the last sections cannot reach the top: keep the one picked, else the last one in view.
+    if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+      if (jumpPick && vis.indexOf(jumpPick) >= 0) best = jumpPick;
+      else vis.forEach(function (id) { if ($(id).getBoundingClientRect().top < window.innerHeight * 0.6) best = id; });
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('#jump-links a'), function (a) {
+      var on = a.getAttribute('data-s') === best;
+      if (on !== a.classList.contains('on')) { a.classList.toggle('on', on); if (on && a.scrollIntoView) a.parentNode.scrollLeft = a.offsetLeft - 40; }
+    });
+  }
+  var jumpTick = false, jumpPick = null;
+  $('jump-links').addEventListener('click', function (e) { var a = e.target.closest && e.target.closest('a[data-s]'); if (a) { jumpPick = a.getAttribute('data-s'); setTimeout(markJump, 50); } });
+  ['wheel', 'touchmove', 'keydown'].forEach(function (ev) { window.addEventListener(ev, function () { jumpPick = null; }, { passive: true }); });
+  window.addEventListener('scroll', function () { if (!jumpTick) { jumpTick = true; requestAnimationFrame(function () { jumpTick = false; markJump(); }); } }, { passive: true });
+
+  // ---- Open or fold every table at once
+  function syncDtAll() {
+    var ds = document.querySelectorAll('details.dt'), all = ds.length && Array.prototype.every.call(ds, function (d) { return d.open; });
+    $('dt-all').textContent = all ? 'Fold all tables' : 'Open all tables';
+  }
+  $('dt-all').addEventListener('click', function () {
+    var ds = document.querySelectorAll('details.dt'), open = !Array.prototype.every.call(ds, function (d) { return d.open; });
+    ['trend', 'types', 'pipe', 'chase'].forEach(function (k) { DT[k] = open; });
+    Array.prototype.forEach.call(ds, function (d) { d.open = open; });
+    saveDT(); syncDtAll();
   });
-  $('open-all').addEventListener('click', function () {
-    var on = this.getAttribute('aria-expanded') !== 'true';
-    SECS.forEach(function (sec) { setOpen(sec, on, true); });
-    if (on && trendModel) { trend(trendModel); types(trendModel); }
-    saveOpen(); syncAll();
-  });
-  window.addEventListener('beforeprint', function () {
-    SECS.forEach(function (sec) { sec.classList.remove('shut'); });
-    var d = $('trend-dt'); if (d) d.open = true;
-    if (trendModel) { trend(trendModel); types(trendModel); }
-  });
-  window.addEventListener('afterprint', function () { SECS.forEach(function (sec) { setOpen(sec, !!opened[sec.id], true); }); });
-  syncAll();
+  window.addEventListener('beforeprint', function () { Array.prototype.forEach.call(document.querySelectorAll('details.dt, details.hw'), function (d) { d.open = true; }); });
+
   render(sel.value);
 
   // ---- One tooltip for every chart: follows the pointer, and opens on tap on phones and tablets
