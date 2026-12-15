@@ -97,6 +97,9 @@
  * device; "Open all tables" opens every one; printing shows all), and each "how it is worked out" note folds too.
  * Tighter layout. A sticky bar under the headline holds the store picker (grouped: Company, Showrooms, Service and
  * online; each with its Approved SO Total, change and a slow/busy dot) and links that jump to each section.
+ * Version 9.4 — the bar with the store picker and section links is the first thing on the page. "Days from Created to
+ * Fully Invoiced" shows all job types as one figure and one bar each; a button per job type shows its steps. The fold
+ * buttons under charts are solid "Show / Hide" buttons.
  * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
  * 13-month trend has the same month last year.
  *
@@ -108,7 +111,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.3.0 · 2026-12-15';
+const BWR_VERSION = '9.4.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1975,7 +1978,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   :focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 2px; }
 
   /* ---- Top: verdict and key figures, on iron */
-  .hero { background: var(--iron); color: #fff; padding: 16px 0 0; }
+  .hero { background: var(--iron); color: #fff; padding: 4px 0 0; }
   .bar { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
   .brand { display: flex; align-items: baseline; gap: 14px; }
   .brand b { font-size: 15px; font-weight: 650; letter-spacing: .01em; }
@@ -1987,7 +1990,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     background-position: calc(100% - 19px) 52%, calc(100% - 14px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
   .picker select:hover { border-color: var(--brass-hi); }
   .picker select option { color: #000; background: #fff; }
-  .period { margin: 22px 0 6px; color: #9FB0B8; font-size: 15px; }
+  .period { margin: 14px 0 6px; color: #9FB0B8; font-size: 15px; }
   h1 { margin: 0; max-width: 42ch; font-weight: 720; font-size: clamp(28px, 3.6vw, 44px); line-height: 1.02;
     font-variation-settings: "wdth" 72; letter-spacing: -.005em; }
   h1 .tone { display: inline-block; width: .34em; height: .34em; border-radius: 50%; margin-left: .18em; vertical-align: .12em; background: var(--steel); }
@@ -2170,6 +2173,21 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .mtable td.up { color: var(--good); } .mtable td.down { color: var(--bad); }
 
   /* days from Created to Fully Invoiced */
+  .tsel { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  .tsel button { display: inline-flex; align-items: baseline; gap: 8px; padding: 7px 12px; border: 1px solid var(--rule); border-radius: 8px; background: #fff; color: var(--ink); font: inherit; font-size: 13.5px; cursor: pointer; }
+  .tsel button b { font-weight: 650; font-feature-settings: var(--mono-num); color: var(--ink-2); } .tsel button b.late { color: var(--bad); }
+  .tsel button:hover { border-color: var(--ink-3); }
+  .tsel button[aria-pressed="true"] { background: var(--iron); border-color: var(--iron); color: #fff; } .tsel button[aria-pressed="true"] b { color: #fff; }
+  .tall { margin-bottom: 10px; } .tall .big { font-size: 26px; font-weight: 650; font-feature-settings: var(--mono-num); margin-right: 10px; }
+  .tov { display: grid; gap: 2px; }
+  .tov-r { display: grid; grid-template-columns: 300px minmax(0, 1fr) 80px; align-items: center; gap: 14px; padding: 6px 4px; border: 0; border-radius: 6px; background: transparent; font: inherit; color: var(--ink); text-align: left; cursor: pointer; }
+  .tov-r:hover { background: #EBF0EF; }
+  .tov-r .nm { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .tov-r .nm .sub { display: inline; margin-left: 8px; font-weight: 400; }
+  .tov-r .tr { position: relative; height: 14px; }
+  .tov-r .tr i { position: absolute; left: 0; top: 0; height: 14px; border-radius: 0 3px 3px 0; background: #3F678C; } .tov-r .tr i.late { background: var(--bad); }
+  .tov-r .tr em { position: absolute; top: -3px; width: 2px; height: 20px; background: var(--brass); }
+  .tov-r .d { text-align: right; font-weight: 650; font-feature-settings: var(--mono-num); font-size: 14px; } .tov-r .d.late { color: var(--bad); }
+  .tnote { margin-top: 10px; }
   .tg { padding: 10px 0 12px; border-bottom: 1px solid #E1E6E5; }
   .tg:last-child { border-bottom: 0; }
   .tg-top { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: baseline; }
@@ -2230,6 +2248,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     .period { margin-top: 30px; } .figs { margin-top: 32px; }
     .sec { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 22px 0; }
     .row { grid-template-columns: 110px 1fr 96px; }
+    .tsel { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -14px 14px; padding: 0 14px; } .tsel::-webkit-scrollbar { display: none; } .tsel button { white-space: nowrap; flex: none; }
+    .tov-r { grid-template-columns: minmax(0, 1fr) 70px; gap: 4px 10px; } .tov-r .nm { white-space: normal; } .tov-r .tr { grid-column: 1 / -1; grid-row: 2; }
     .row.brk { grid-template-columns: 110px minmax(0, 1fr); gap: 4px 14px; } .row.brk .q { grid-column: 1 / -1; }
     .row .q { display: none; }
     .steps .row { grid-template-columns: 1fr 110px; } .steps .track { grid-column: 1 / -1; grid-row: 2; }
@@ -2263,10 +2283,12 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   details.dt > summary::before { content: "+"; display: inline-block; width: 18px; font-weight: 700; }
   details.dt[open] > summary::before { content: "−"; }
   /* Sticky bar: store picker, jump to a section, open every table */
-  .jump { position: sticky; top: 0; z-index: 20; background: rgba(232,236,235,.95); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border-bottom: 1px solid var(--rule); }
+  .jump { position: sticky; top: 0; z-index: 20; background: var(--iron); color: #fff; border-bottom: 1px solid var(--iron-line); box-shadow: 0 2px 10px rgba(0,0,0,.18); }
+  .jbrand { display: flex; flex-direction: column; line-height: 1.15; flex: none; margin-right: 4px; }
+  .jbrand b { font-size: 13.5px; font-weight: 650; } .jbrand span { font-size: 12px; color: #9FB0B8; }
   .jump-in { display: flex; align-items: center; gap: 14px; min-height: 56px; }
   .vp { position: relative; flex: none; }
-  .vp-btn { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px; border-radius: 8px; border: 0; background: var(--iron); color: #fff; font: inherit; font-size: 14.5px; cursor: pointer; }
+  .vp-btn { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 14px; border-radius: 8px; border: 1px solid rgba(255,255,255,.28); background: var(--iron-2); color: #fff; font: inherit; font-size: 14.5px; cursor: pointer; }
   .vp-btn .vp-k { color: #9FB0B8; font-size: 12.5px; }
   .vp-btn::after { content: ""; width: 7px; height: 7px; margin-left: 4px; border-right: 2px solid var(--brass-hi); border-bottom: 2px solid var(--brass-hi); transform: rotate(45deg) translateY(-2px); transition: transform .15s; }
   .vp-btn[aria-expanded="true"]::after { transform: rotate(-135deg) translate(-2px, 0); }
@@ -2287,24 +2309,30 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .vp-opt .dot.slow { background: var(--bad); } .vp-opt .dot.busy { background: var(--good); }
   .links { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; }
   .links::-webkit-scrollbar { display: none; }
-  .links a { white-space: nowrap; padding: 8px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; font-size: 13.5px; font-weight: 560; }
-  .links a:hover { color: var(--ink); background: rgba(255,255,255,.6); }
-  .links a.on { color: var(--ink); background: var(--slab); box-shadow: inset 0 -2px 0 var(--iron); }
-  .dtall { flex: none; height: 34px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 8px; background: transparent; color: var(--ink-2); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-  .dtall:hover { border-color: var(--ink-3); color: var(--ink); }
+  .links.more-r { -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent); mask-image: linear-gradient(90deg, #000 85%, transparent); }
+  @media (max-width: 1500px) { .jbrand { max-width: 118px; } .jbrand b { font-size: 12.5px; } .jbrand span { display: none; } }
+  .links a { white-space: nowrap; padding: 8px 7px; border-radius: 6px; color: #B9C6CC; text-decoration: none; font-size: 13px; font-weight: 560; }
+  .links a:hover { color: #fff; background: rgba(255,255,255,.08); }
+  .links a.on { color: #fff; background: rgba(255,255,255,.1); box-shadow: inset 0 -2px 0 var(--brass-hi); }
+  .dtall { flex: none; height: 34px; padding: 0 12px; border: 1px solid var(--brass-hi); border-radius: 8px; background: transparent; color: var(--brass-hi); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .dtall:hover { background: var(--brass-hi); color: var(--iron); }
   /* Folded tables and notes */
-  details.dt { margin-top: 12px; border-top: 1px solid var(--rule); }
-  details.dt > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 10px 0 4px; font-size: 13.5px; font-weight: 620; color: var(--ink-2); list-style: none; }
-  details.dt > summary:hover { color: var(--ink); }
+  details.dt { margin-top: 16px; }
+  details.dt > summary { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; list-style: none; padding: 9px 16px 9px 10px; border-radius: 9px;
+    background: var(--iron); color: #fff; font-size: 14px; font-weight: 650; box-shadow: 0 1px 3px rgba(16,24,28,.25); }
   details.dt > summary::-webkit-details-marker, details.hw > summary::-webkit-details-marker { display: none; }
-  details.dt > summary::before { content: "+"; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; background: var(--slab); border: 1px solid var(--rule); font-weight: 700; font-size: 13px; line-height: 1; }
-  details.dt[open] > summary::before { content: "−"; }
+  details.dt > summary::before { content: "+"; display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--brass-hi); color: var(--iron); font-size: 16px; font-weight: 800; line-height: 1; }
+  details.dt > summary:hover { background: #2C3A42; }
+  details.dt > summary .act::before { content: "Show"; } details.dt[open] > summary .act::before { content: "Hide"; }
+  details.dt[open] > summary { background: #fff; color: var(--ink); box-shadow: inset 0 0 0 1px var(--rule); margin-bottom: 12px; }
+  details.dt[open] > summary::before { content: "−"; background: var(--iron); color: #fff; }
   details.hw { margin-top: 2px; }
   details.hw > summary { display: inline-block; cursor: pointer; font-size: 12.5px; color: var(--ink-3); list-style: none; text-decoration: underline dotted; text-underline-offset: 3px; }
   details.hw > summary:hover { color: var(--ink-2); }
   details.hw[open] > summary { margin-bottom: 6px; }
   @media (max-width: 860px) {
     .jump-in { flex-wrap: wrap; gap: 4px 8px; padding: 8px 0 4px; min-height: 0; }
+    .jbrand { display: none; }
     .vp { flex: 1 1 100%; } .vp-btn { width: 100%; justify-content: space-between; } .vp-btn b { margin-right: auto; }
     .vp-panel { position: fixed; left: 12px; right: 12px; top: 64px; width: auto; max-height: calc(100vh - 80px); }
     .vp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2319,20 +2347,9 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header class="hero">
-  <div class="wrap">
-    <div class="bar">
-      <div class="brand"><b>Classic Fireplace &amp; BBQ Store</b><span>Sales Snapshot</span></div>
-    </div>
-    <p class="period" id="period"></p>
-    <h1 id="title"></h1>
-    <p class="lede" id="lede"></p>
-    <div class="figs" id="figs"></div>
-    <p class="fignote" id="fignote"></p>
-  </div>
-</header>
 <nav class="jump" aria-label="Store and sections">
   <div class="wrap jump-in">
+    <div class="jbrand"><b>Classic Fireplace &amp; BBQ Store</b><span>Sales Snapshot</span></div>
     <div class="vp">
       <button class="vp-btn" id="vp-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="vp-panel"><span class="vp-k">Showing</span><b id="vp-name"></b></button>
       <div class="vp-panel" id="vp-panel" role="dialog" aria-label="Choose a store or team" hidden></div>
@@ -2342,6 +2359,15 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     <button class="dtall" id="dt-all" type="button">Open all tables</button>
   </div>
 </nav>
+<header class="hero">
+  <div class="wrap">
+    <p class="period" id="period"></p>
+    <h1 id="title"></h1>
+    <p class="lede" id="lede"></p>
+    <div class="figs" id="figs"></div>
+    <p class="fignote" id="fignote"></p>
+  </div>
+</header>
 
 <main class="wrap">
   <section class="sec" id="s-trend">
@@ -2544,7 +2570,7 @@ var SNAP = __SNAPSHOT_JSON__;
   var DT = {}, DT_KEY = 'bwr-open-tables';
   try { DT = JSON.parse(localStorage.getItem(DT_KEY) || '{}') || {}; } catch (e) { /* storage blocked */ }
   function fold(key, label, html) {
-    return '<details class="dt" data-k="' + key + '"' + (DT[key] ? ' open' : '') + '><summary>' + esc(label) + '</summary><div class="dt-in">' + html + '</div></details>';
+    return '<details class="dt" data-k="' + key + '"' + (DT[key] ? ' open' : '') + '><summary><span><span class="act"></span> ' + esc(label) + '</span></summary><div class="dt-in">' + html + '</div></details>';
   }
   function saveDT() { try { localStorage.setItem(DT_KEY, JSON.stringify(DT)); } catch (e) { /* storage blocked */ } }
   document.addEventListener('toggle', function (e) {
@@ -2718,7 +2744,7 @@ var SNAP = __SNAPSHOT_JSON__;
         '<td class="r ' + (c ? (c.d > 0 ? 'up' : c.d < 0 ? 'down' : '') : '') + '">' + (c ? arrow(c.d) + esc(c.t) : '') + '</td>' +
         (tg ? '<td class="r">' + (tg[i] != null ? fmt(tg[i], f.f) + '<span class="sub">' + Math.round(100 * (s[i] || 0) / tg[i]) + '% of target</span>' : '') + '</td>' : '') + '</tr>';
     }).reverse().join('');
-    $('trend-table').innerHTML = fold('trend', 'Month by month, against the same month last year', '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
+    $('trend-table').innerHTML = fold('trend', 'the month-by-month table, against last year', '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
       (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div>');
   }
 
@@ -2779,7 +2805,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var dt = cur - prev;
     rows += '<tr class="tot"><td>All types</td><td class="r">' + num(cur) + '</td><td class="r hide-s">' + num(prev) + '</td><td class="chg ' + (dt > 0 ? 'up' : dt < 0 ? 'down' : '') + '">' +
       (dt ? arrow(Math.sign(dt)) + num(Math.abs(dt)) : 'same') + '</td><td class="r hide-s">' + usd(t.reduce(function (s, x) { return s + x.usd; }, 0)) + '</td></tr>';
-    $('types').innerHTML = out + fold('types', 'Table: these two weeks against the two before', '<div class="tw"><table><thead><tr><th>SO Type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
+    $('types').innerHTML = out + fold('types', 'the SO Type table: these two weeks against the two before', '<div class="tw"><table><thead><tr><th>SO Type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
       '<th class="r hide-s">SO Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>');
   }
 
@@ -2881,7 +2907,7 @@ var SNAP = __SNAPSHOT_JSON__;
             '<td class="r">' + usd(o[O.usd]) + '</td></tr>';
         }).join('') + '</tbody></table>' + (pick.length > shown.length ? '<button class="more" id="pipe-more">Show all ' + num(pick.length) + '</button>' : '') + '</div>';
     }
-    $('pipe').innerHTML = bar + cards + fold('pipe', 'Table: open orders by age (under 30 to 180+ days)', mx + olist);
+    $('pipe').innerHTML = bar + cards + fold('pipe', 'open orders by age (under 30 to 180+ days)', mx + olist);
     Array.prototype.forEach.call(document.querySelectorAll('#pipe .split-by button'), function (b) {
       b.addEventListener('click', function () { pipeState = { by: b.getAttribute('data-b'), cell: null, all: false }; pipe(m); });
     });
@@ -3070,6 +3096,7 @@ var SNAP = __SNAPSHOT_JSON__;
       .forEach(function (r) { if (left > 0) { fl[r[1]]++; left--; } });
     return fl.map(function (x) { return (x / 10).toFixed(1); });
   }
+  var stepsState = { pick: null };
   function steps(m) {
     var T = m.timing || { groups: [], leftOut: {} }, g = T.groups;
     var lo = Object.keys(T.leftOut || {}).map(function (k) { return num(T.leftOut[k]) + ' ' + k; });
@@ -3077,29 +3104,52 @@ var SNAP = __SNAPSHOT_JSON__;
       'A date earlier than the step before it counts as 0 days. Typical = the median job. % within = jobs that took no longer than the goal.' + (lo.length ? ' Left out: ' + lo.join(', ') + '.' : '');
     if (!g.length) { $('steps-say').textContent = 'No jobs were Fully Invoiced in the last ' + (T.days || 90) + ' days with every date needed.'; $('steps').innerHTML = ''; return; }
     var lead = g.filter(function (x) { return x.kind === 'install'; })[0] || g[0], lr = tenths(lead.steps.map(function (s) { return s.avg; }), lead.whole.avg);
-    var say = 'On average, “' + lead.label + '” jobs took ' + d1(lead.whole.avg) + ' days from Created to Fully Invoiced: ' +
-      lead.steps.map(function (s, i) { return lr[i] + ' ' + s.label; }).join(', ') + '.';
+    var slowest = g.slice().sort(function (a2, b2) { return b2.whole.avg - a2.whole.avg; })[0];
+    var nAll = g.reduce(function (t, x) { return t + x.n; }, 0), avgAll = g.reduce(function (t, x) { return t + x.whole.avg * x.n; }, 0) / (nAll || 1);
+    var say = 'A job took ' + d1(avgAll) + ' days on average from Created to Fully Invoiced (' + num(nAll) + ' jobs). Slowest: “' + slowest.label + '”, ' + d1(slowest.whole.avg) + ' days.';
     var slow = [];
     g.forEach(function (x) { x.steps.forEach(function (s) { if (s.goal && s.avg > s.goal) slow.push(x.label + ': ' + s.label + ' (' + d1(s.avg) + ' days, goal ' + s.goal + ')'); }); });
-    if (slow.length) say += ' Over the goal on average: ' + slow.slice(0, 3).join('; ') + (slow.length > 3 ? '; and ' + (slow.length - 3) + ' more' : '') + '.';
+    if (slow.length) say += ' ' + num(slow.length) + (slow.length === 1 ? ' step is' : ' steps are') + ' over the goal on average.';
     $('steps-say').textContent = say;
+    var pick = stepsState.pick && g.some(function (x) { return x.key === stepsState.pick; }) ? stepsState.pick : null;
+    var N = g.reduce(function (t, x) { return t + x.n; }, 0);
+    var all = g.reduce(function (t, x) { return t + x.whole.avg * x.n; }, 0) / (N || 1);
+    var inGoal = g.filter(function (x) { return x.whole.goal; }), nG = inGoal.reduce(function (t, x) { return t + x.n; }, 0);
+    var onT = nG ? inGoal.reduce(function (t, x) { return t + x.whole.onTime * x.n; }, 0) / nG : null;
     var mx = Math.max.apply(null, g.map(function (x) { return Math.max(x.whole.avg, x.whole.goal || 0); }).concat([1])) * 1.05;
-    $('steps').innerHTML = '<div class="plot">' + g.map(function (x) {
-      var r = tenths(x.steps.map(function (s) { return s.avg; }), x.whole.avg), W = x.whole;
-      var bar = x.steps.map(function (s, i) {
-        return '<i style="width:' + (100 * s.avg / mx) + '%;background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '" data-tip="' +
-          esc(x.label + ', ' + s.label + ': ' + r[i] + ' days on average, typical ' + s.median + (s.goal ? ', goal ' + s.goal + ', ' + Math.round(100 * s.onTime) + '% within' : '')) + '"></i>';
+    var late = function (x) { return x.whole.goal && x.whole.avg > x.whole.goal; };
+    var btns = '<div class="tsel" role="group" aria-label="Job type"><button data-k="" aria-pressed="' + !pick + '"><span>All job types</span><b>' + d1(all) + ' d</b></button>' +
+      g.map(function (x) { return '<button data-k="' + esc(x.key) + '" aria-pressed="' + (pick === x.key) + '"><span>' + esc(x.label) + '</span><b' + (late(x) ? ' class="late"' : '') + '>' + d1(x.whole.avg) + ' d</b></button>'; }).join('') + '</div>';
+    var body;
+    if (!pick) {
+      body = '<div class="tall"><b class="big">' + d1(all) + ' days</b><span class="sub" style="display:inline">on average from Created to Fully Invoiced, ' + num(N) + ' jobs' + (onT != null ? ' · ' + Math.round(100 * onT) + '% within their goal' : '') + '</span></div>' +
+        '<div class="tov">' + g.map(function (x) {
+          var W = x.whole;
+          return '<button class="tov-r" data-k="' + esc(x.key) + '" data-tip="' + esc(x.label + ': ' + d1(W.avg) + ' days on average, ' + num(x.n) + ' jobs, typical ' + W.median + (W.goal ? ', goal ' + W.goal : '') + '. Tap for the steps.') + '">' +
+            '<span class="nm">' + esc(x.label) + '<span class="sub">' + num(x.n) + ' jobs</span></span>' +
+            '<span class="tr"><i class="' + (late(x) ? 'late' : '') + '" style="width:' + (100 * W.avg / mx) + '%"></i>' + (W.goal ? '<em style="left:' + (100 * W.goal / mx) + '%"></em>' : '') + '</span>' +
+            '<span class="d' + (late(x) ? ' late' : '') + '">' + d1(W.avg) + ' days</span></button>';
+        }).join('') + '</div><p class="sub tnote">Red = took longer than the goal for the whole job (the gold mark). Pick a job type above, or tap a bar, to see its steps.</p>';
+    } else {
+      var x = g.filter(function (y) { return y.key === pick; })[0], r = tenths(x.steps.map(function (st) { return st.avg; }), x.whole.avg), W = x.whole;
+      var bar = x.steps.map(function (st, i) {
+        return '<i style="width:' + (100 * st.avg / mx) + '%;background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '" data-tip="' +
+          esc(x.label + ', ' + st.label + ': ' + r[i] + ' days on average, typical ' + st.median + (st.goal ? ', goal ' + st.goal + ', ' + Math.round(100 * st.onTime) + '% within' : '')) + '"></i>';
       }).join('') + (W.goal ? '<span class="goal" style="left:' + (100 * W.goal / mx) + '%" data-tip="' + esc('Goal for the whole job: ' + W.goal + ' days') + '"></span>' : '');
-      return '<div class="tg"><div class="tg-top"><div><b class="nm">' + esc(x.label) + '</b><span class="sub">' + num(x.n) + (x.n === 1 ? ' job' : ' jobs') + '</span></div>' +
+      body = '<div class="tg"><div class="tg-top"><div><b class="nm">' + esc(x.label) + '</b><span class="sub">' + num(x.n) + (x.n === 1 ? ' job' : ' jobs') + '</span></div>' +
         '<div class="tot"><b>' + d1(W.avg) + ' days</b><span class="sub">typical ' + W.median + (W.goal ? ' · goal ' + W.goal + ', ' + Math.round(100 * W.onTime) + '% within' : '') + '</span></div></div>' +
-        '<div class="tg-bar">' + bar + '</div><ul class="tg-steps">' + x.steps.map(function (s, i) {
-          var late = s.goal && s.avg > s.goal;
-          return '<li><i style="background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '"></i>' + esc(s.label) + ' <b' + (late ? ' class="late"' : '') + '>' + r[i] + ' days</b>' +
-            '<span class="sub">typical ' + s.median + (s.goal ? ' · goal ' + s.goal + ', ' + Math.round(100 * s.onTime) + '% within' : ' · no goal') + '</span></li>';
+        '<div class="tg-bar">' + bar + '</div><ul class="tg-steps">' + x.steps.map(function (st, i) {
+          var lt = st.goal && st.avg > st.goal;
+          return '<li><i style="background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '"></i>' + esc(st.label) + ' <b' + (lt ? ' class="late"' : '') + '>' + r[i] + ' days</b>' +
+            '<span class="sub">typical ' + st.median + (st.goal ? ' · goal ' + st.goal + ', ' + Math.round(100 * st.onTime) + '% within' : ' · no goal') + '</span></li>';
         }).join('') + '</ul>' +
         (x.goBacks ? '<span class="sub">' + num(x.goBacks.n) + (x.goBacks.n === 1 ? ' job needed a go-back' : ' jobs needed a go-back') + (x.goBacks.avgDays ? ', adding ' + d1(x.goBacks.avgDays) + ' days on average after the work was first Done' : '') + '.</span>' : '') +
         (x.note ? '<span class="sub">' + esc(x.note) + '</span>' : '') + '</div>';
-    }).join('') + '</div>';
+    }
+    $('steps').innerHTML = '<div class="plot">' + btns + body + '</div>';
+    Array.prototype.forEach.call(document.querySelectorAll('#steps .tsel button, #steps .tov-r'), function (bt) {
+      bt.addEventListener('click', function () { stepsState.pick = bt.getAttribute('data-k') || null; steps(m); });
+    });
   }
 
   // ---- Orders to chase
@@ -3130,7 +3180,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var hidden = rows.length - shown.length, beyond = (chaseState.reason ? (c.groups.filter(function (g) { return g.key === chaseState.reason; })[0] || {}).n : c.n) - rows.length;
     var more = hidden > 0 ? '<button class="more" id="more">Show all ' + num(rows.length) + '</button>' : '';
     if (beyond > 0 && (chaseState.all || hidden <= 0)) more += '<p class="sub">The ' + num(beyond) + ' smallest are not listed.</p>';
-    $('chase').innerHTML = aging(m) + fold('chase', 'List: ' + num(c.n) + ' sales orders to follow up, biggest first', chips + table + more);
+    $('chase').innerHTML = aging(m) + fold('chase', 'the ' + num(c.n) + ' sales orders to follow up', chips + table + more);
     Array.prototype.forEach.call(document.querySelectorAll('#chase .chip, #chase .ag-row'), function (b) {
       b.addEventListener('click', function () {
         var r = b.getAttribute('data-r') || null;
@@ -3211,8 +3261,11 @@ var SNAP = __SNAPSHOT_JSON__;
       var label = id === 's-break' && bt ? (/sales rep/i.test(bt) ? 'By Sales Rep' : 'By store') : JUMP[id];
       return '<a href="#' + id + '" data-s="' + id + '">' + label + '</a>';
     }).join('');
-    syncDtAll(); markJump();
+    syncDtAll(); markJump(); fadeLinks();
   }
+  function fadeLinks() { var L = $('jump-links'); L.classList.toggle('more-r', L.scrollWidth - L.clientWidth - L.scrollLeft > 4); }
+  $('jump-links').addEventListener('scroll', fadeLinks, { passive: true });
+  window.addEventListener('resize', fadeLinks);
   function markJump() {
     var best = null;
     var vis = Object.keys(JUMP).filter(function (id) { var el = $(id); return el && el.style.display !== 'none'; });
