@@ -122,6 +122,10 @@
  * order's Last Invoiced Date and Invoiced Total in the lines report). Cost is labelled as today's cost (Striven keeps
  * one cost per item). Service views say In Progress where showrooms say Approved; Quotes and Units are not shown for
  * Service (Service Work Orders are not quoted and are not in the lines report).
+ * Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
+ * against the same days last year, split into parts and accessories / labour and charges. Needs the SO Type "Service
+ * Work Order" in the sales order lines report; until then the section says so. Service lines stay out of the showroom
+ * units. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
  *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
@@ -150,6 +154,7 @@ const BWR = {
   MAX_ITEMS_PAGE: 200,             // orders listed under "Orders to chase" on the page (it shows 15, then "Show all")
   MAX_ITEMS_EMAIL: 5,              // ...and in the email
   MAX_BREAKDOWN: 12,
+  MAX_SVC_SKUS: 300,               // items listed in Service's "Parts and accessories sold"
   MAX_SKUS: 250,                   // accessory SKUs per view in "Units sold" (every appliance SKU is always kept)               // stores / reps in the bar chart
   STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
@@ -751,6 +756,8 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   // Item sales with the store of their Sales Rep (the line report has no store), like the orders without a Store column
   const repStores = inputs.opts.repStores || {}, svcStores = BWR.SERVICE_STORES.map(x => String(x).toLowerCase());
   ctx.items = (inputs.items || []).map(t => {
+    // Lines of Service Work Orders belong to Service (parts and accessories it sells), whoever wrote them
+    if (/service/i.test(String(t.SOType || ''))) return Object.assign({ Store: 'Service', Svc: true }, t);
     let st = repStores[String(t.Rep || '').trim().toLowerCase()] || 'Unassigned';
     if (svcStores.indexOf(String(st).toLowerCase()) >= 0) st = BWR.SERVICE_TEAM_SALES;
     return Object.assign({ Store: st }, t);
@@ -988,7 +995,9 @@ function bwrBuildView_(v, ctx) {
   const showroomOnly = quoted && v.name !== BWR.SERVICE_TEAM_SALES;
   const quoteMix = showroomOnly ? bwrQuoteMix_(v.quoteRows, cur, prev) : null;
   // Units sold (sales views only: Service Work Orders and online orders are not in the line report)
-  const itemsV = showroomOnly && ctx.items && ctx.items.length ? (v.kind === 'whole' || v.wide ? ctx.items : ctx.items.filter(t => t.Store === v.name)) : [];
+  const itemsV = showroomOnly && ctx.items && ctx.items.length ? (v.kind === 'whole' || v.wide ? ctx.items.filter(t => !t.Svc) : ctx.items.filter(t => t.Store === v.name)) : [];
+  // Service: the parts and accessories on its Service Work Orders ({missing: true} when the report has none yet)
+  const svcItems = v.kind === 'service' && ctx.items && ctx.items.length ? bwrServiceItems_(ctx.items.filter(t => t.Svc), ctx) : null;
   // Invoiced units only when the line report carries invoice dates for (nearly) every Completed order
   const unitSales = itemsV.length ? { sold: bwrUnits_(itemsV, ctx, 'sold'), inv: ctx.itemsInvoiced ? bwrUnits_(itemsV, ctx, 'inv') : null } : null;
 
@@ -1142,7 +1151,7 @@ function bwrBuildView_(v, ctx) {
     figNote: v.kind === 'whole' ? 'Jobs quoted and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
       'Orders Approved, SO totals and Fully Invoiced count every sales order, split into Sales, Service (Service Work Orders) and Online.' : '',
     figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, timing: timing, chase: chase,
-    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets, quoteMix: quoteMix, units: unitSales,
+    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets, quoteMix: quoteMix, units: unitSales, svcItems: svcItems,
     openFilter: { seg: v.kind === 'whole' ? null : v.kind === 'online' ? 'online' : v.kind === 'service' ? 'service' : 'sales', store: v.wide || v.kind !== 'sales' ? null : v.name },
   };
 }
@@ -2015,6 +2024,8 @@ function bwrUsedItems_(s) {
   Object.keys(s.models || {}).forEach(k => {
     const u = s.models[k].units;
     if (u) ['sold', 'inv'].forEach(b => { if (u[b]) u[b].skus.forEach(x => { if (info[x[0]]) out[x[0]] = info[x[0]]; }); });
+    const sv = s.models[k].svcItems;
+    if (sv && sv.skus) sv.skus.forEach(x => { if (info[x[0]]) out[x[0]] = info[x[0]]; });
   });
   return out;
 }
@@ -2101,6 +2112,38 @@ function bwrUnits_(all, ctx, basis) {
   const lyOf = r => ({ from: bwrAddDays_(r.from, -364), to: bwrAddDays_(r.to, -364) });
   return { from: from, year: y0.slice(0, 4), months: months, ytd: ytd, lyYtd: lyYtd, split: split, skus: skus,
     cur: fmt(sum(ctx.cur)), prev: fmt(sum(ctx.prev)), ly: covers(lyOf(ctx.cur)) ? fmt(sum(lyOf(ctx.cur))) : null };
+}
+
+/**
+ * What Service sells on its Service Work Orders (parts, accessories, and its charges), this year so far against the
+ * same days last year. Lines are dated by Approved On when Striven gives one, otherwise by the order date.
+ * skus: [item, units, lyUnits, sales, lySales, cost, lyCost, orders, lyOrders], the busiest BWR.MAX_SVC_SKUS by units.
+ */
+function bwrServiceItems_(items, ctx) {
+  if (!items.length) return { missing: true };
+  const lastDay = ctx.months[ctx.months.length - 1].to, y0 = lastDay.slice(0, 4) + '-01-01';
+  const ytdR = { from: y0, to: lastDay }, lyR = { from: bwrAddMonths_(y0, -12), to: bwrAddMonths_(lastDay, -12) };
+  const from = items.reduce((m, t) => t.Day < m ? t.Day : m, items[0].Day), hasLy = lyR.from >= from;
+  // Parts and accessories = items in a Hearth or BBQ category; labour and charges = the rest (install, removal,
+  // delivery, gas line, non-inventory items...), which Striven files under other categories or none
+  const isPart = t => t.Group !== 'services';
+  const sk = {}, z = () => ({ q: 0, rev: 0, cost: 0, n: 0 }), tot = [z(), z()], lab = [z(), z()];
+  const add = (r, at) => items.forEach(t => {
+    if (t.Day < r.from || t.Day > r.to || t.Group === 'discount') return;
+    const x = sk[t.ItemNumber] || (sk[t.ItemNumber] = [t.ItemNumber, 0, 0, 0, 0, 0, 0, 0, 0]);
+    x[1 + at] += t.Qty; x[3 + at] += t.Revenue; x[5 + at] += t.Cost; x[7 + at] += t.Lines;
+    const o = isPart(t) ? tot[at] : lab[at];
+    o.q += t.Qty; o.rev += t.Revenue; o.cost += t.Cost;
+  });
+  add(ytdR, 0);
+  if (hasLy) add(lyR, 1);
+  const skus = Object.keys(sk).map(k => sk[k].map((v, i) => i ? Math.round(v) : v)).filter(x => x[1] > 0 || x[2] > 0)
+    .sort((a, b) => b[1] - a[1] || b[3] - a[3]).slice(0, BWR.MAX_SVC_SKUS);
+  const grp = {}; items.forEach(t => { grp[t.ItemNumber] = t.Group; });
+  const r = o => ({ units: Math.round(o.q), sales: Math.round(o.rev), cost: Math.round(o.cost) });
+  const nItems = at => Object.keys(sk).filter(k => sk[k][1 + at] > 0 && grp[k] !== 'services').length;
+  return { year: y0.slice(0, 4), from: from, ytd: r(tot[0]), ly: hasLy ? r(tot[1]) : null, labour: r(lab[0]), lyLabour: hasLy ? r(lab[1]) : null,
+    items: nItems(0), lyItems: hasLy ? nItems(1) : null, skus: skus };
 }
 
 /**
@@ -2723,7 +2766,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
   #collect-more .qtiles, #units-more .qtiles { margin-top: 14px; } #units-more details.dt { margin-top: 12px; }
   #units-more td .sub { font-size: 11.5px; color: var(--ink-3); }
-  #units-more td.inm { max-width: 46ch; } #units-more td.sku { font-feature-settings: var(--mono-num); white-space: nowrap; font-size: 12.5px; color: var(--ink-2); }
+  #units-more td.inm, #svci-box td.inm { max-width: 46ch; } #svci-box td.sku { white-space: nowrap; font-size: 12.5px; color: var(--ink-2); } #svci-box td.inm .sub { display: block; } #svci-box td.inm .only-s { display: none; } #svci-box td.r, #svci-box th.r { padding-left: 12px; white-space: nowrap; } #svci-box td.r.sub { padding-right: 12px; color: var(--ink-3); } #units-more td.sku { font-feature-settings: var(--mono-num); white-space: nowrap; font-size: 12.5px; color: var(--ink-2); }
   #units-more td.inm .sub { display: block; }
   .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
   .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
@@ -2769,7 +2812,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
   @media (min-width: 1500px) { .sec { grid-template-columns: 280px minmax(0, 1fr); gap: 40px; } .rail p, .rail .say, .rail .how { max-width: 40ch; } }
   @media (max-width: 1100px) {
-    .figs, .figs.n4 { grid-template-columns: repeat(3, 1fr); }
+    .figs, .figs.n4, .figs.n5 { grid-template-columns: repeat(3, 1fr); }
     .fig:nth-child(3n) { border-right: 0; margin-right: 0; }
     .fig:nth-child(n+4) { border-top: 1px solid var(--iron-line); }
   }
@@ -2807,10 +2850,11 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     table.cards td.c { grid-column: 1; grid-row: 1; } table.cards td.r { grid-column: 2; grid-row: 1; text-align: right; }
     table.cards td.why { grid-column: 1; grid-row: 2; color: var(--ink-2); font-size: 13px; } table.cards td.days { grid-column: 2; grid-row: 2; text-align: right; font-size: 13px; }
     table.qm td + td { padding-left: 0; }
+    #svci-box td.inm { max-width: 52vw; } #svci-box td.inm .only-s { display: block; }
     #units-more td.inm { max-width: 48vw; } #units-more td.inm .sub { display: none; }
     #units-more .nm2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
     #units-more td.r, #units-more th.r { padding-left: 8px; }
-    .figs, .figs.n4 { grid-template-columns: repeat(2, 1fr); }
+    .figs, .figs.n4, .figs.n5 { grid-template-columns: repeat(2, 1fr); }
     .fig:nth-child(3n) { border-right: 1px solid var(--iron-line); margin-right: 22px; }
     .fig:nth-child(2n) { border-right: 0; margin-right: 0; }
     .fig:nth-child(n+3) { border-top: 1px solid var(--iron-line); }
@@ -2961,6 +3005,12 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <div class="key" id="units-key"></div></div>
     <div><div class="ubar"><div class="seg" id="units-basis" role="group" aria-label="Count"></div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div></div>
       <div class="plot tc" id="units"></div><div id="units-more"></div></div>
+  </section>
+  <section class="sec" id="s-svcitems" data-nosvc>
+    <div class="rail"><h2>Parts and accessories sold by Service</h2>
+      <p class="say" id="svci-say"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="svci-how"></p></details></div>
+    <div><div id="svci-tiles"></div><div id="svci-box"></div></div>
   </section>
   <section class="sec" id="s-types">
     <div class="rail"><h2>Sales orders created, by SO Type</h2>
@@ -3811,7 +3861,74 @@ var SNAP = __SNAPSHOT_JSON__;
       units(trendModel); return;
     }
     if (e.target.id === 'sku-more') { skuState.all = true; skuTable(trendModel.units[unitBasis]); }
+    if (e.target.id === 'svci-more') { svcState.all = true; svcTable(trendModel.svcItems); }
   });
+  // Service: what it sells on its Service Work Orders, top 25 by units (or all), this year so far against last year
+  var svcState = { q: '', kind: 'parts', cat: '', sort: 'units', all: false };
+  function svcItems(m) {
+    var S = m.svcItems, sec = $('s-svcitems');
+    if (!S) { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    $('svci-how').textContent = 'From Striven’s sales order lines report (Hub tab BWR_ITEM_SALES), for Service Work Orders that are In Progress or Completed. ' +
+      'Each line is dated by the work order’s date in that report. Parts and accessories = items in a Hearth or BBQ category (venting, accessories, BBQ parts...); labour and charges = the rest (install, removal, delivery, gas line, non-inventory items). ' +
+      'Units are the quantities on the lines; sales are before tax; orders = how many work order lines carried the item. ' +
+      'Margin uses today’s item cost (Striven keeps one cost per item). This year so far is compared with the same days last year.';
+    if (S.missing) {
+      $('svci-say').textContent = 'Service Work Orders are not in the sales order lines report yet, so there is nothing to list.';
+      $('svci-tiles').innerHTML = '<p class="sub">To fill this in: in Striven, open the sales order lines report, add the SO Type “Service Work Order” to its filter (with the statuses In Progress and Completed), save, then run bwrSyncItems() once.</p>';
+      $('svci-box').innerHTML = ''; return;
+    }
+    var Y = S.ytd, L = S.ly, pctF = function (v) { return v == null ? '–' : v.toFixed(1) + '%'; };
+    var gm = function (o) { return o && o.sales > 0 ? 100 * (o.sales - o.cost) / o.sales : null; };
+    var top = S.skus[0], info = top && (SNAP.items || {})[top[0]];
+    var I0 = SNAP.items || {}, topP = S.skus.filter(function (x) { return (I0[x[0]] || [])[2] !== 'services'; })[0], infoP = topP && I0[topP[0]];
+    $('svci-say').textContent = 'Service sold ' + num(Y.units) + ' parts and accessories (' + num(S.items) + ' different items) in ' + S.year + ' so far, for ' + usd(Y.sales) +
+      (L ? ', against ' + num(L.units) + ' and ' + usd(L.sales) + ' on the same days last year' : '') + '. Labour and charges added ' + usd(S.labour.sales) +
+      (S.lyLabour ? ' (' + usd(S.lyLabour.sales) + ')' : '') + '.' + (topP ? ' Most sold: ' + (infoP ? infoP[0] : topP[0]) + ', ' + num(topP[1]) + ' units.' : '');
+    var tile = function (l, a, b, f, pts) {
+      var dd = b == null || a == null ? null : a - b;
+      return '<div class="qt"><span class="l">' + l + '</span><b>' + f(a) + '</b>' + (dd == null ? '' : '<span class="c ' + (dd > 0 ? 'up' : dd < 0 ? 'down' : '') + '">' + arrow(dd) +
+        (pts ? Math.abs(dd).toFixed(1) + ' pts' : chgP(a, b).replace(/^[+−]/, '')) + '</span><span class="w">last year ' + f(b) + '</span>') + '</div>';
+    };
+    $('svci-tiles').innerHTML = '<div class="qtiles">' + tile('Parts sold, ' + esc(S.year) + ' so far (units)', Y.units, L && L.units, num) + tile('Parts sales, before tax', Y.sales, L && L.sales, usd) +
+      tile('Parts margin, at today’s cost', gm(Y), gm(L), pctF, true) + tile('Labour and charges', S.labour.sales, S.lyLabour && S.lyLabour.sales, usd) + '</div>';
+    svcTable(S);
+  }
+  function svcTable(S) {
+    var box = $('svci-box');
+    if (!box || !S || !S.skus) return;
+    var I = SNAP.items || {}, q = svcState.q.toLowerCase(), cats = {};
+    var rows = S.skus.map(function (x) {
+      var info = I[x[0]] || ['', '', ''];
+      return { sku: x[0], name: info[0], cat: info[1] || 'No category', part: info[2] !== 'services', u: x[1], lu: x[2], s: x[3], ls: x[4], c: x[5], o: x[7], lo: x[8] };
+    });
+    rows = rows.filter(function (r) { return (svcState.kind === 'all' || r.part === (svcState.kind === 'parts')) && (!svcState.cat || r.cat === svcState.cat) && (!q || (r.sku + ' ' + r.name + ' ' + r.cat).toLowerCase().indexOf(q) >= 0); });
+    var by = { units: function (a, b) { return b.u - a.u || b.s - a.s; }, sales: function (a, b) { return b.s - a.s; },
+      up: function (a, b) { return (b.u - b.lu) - (a.u - a.lu); }, down: function (a, b) { return (a.u - a.lu) - (b.u - b.lu); } }[svcState.sort];
+    rows.sort(by);
+    var shown = svcState.all ? rows : rows.slice(0, 25);
+    S.skus.forEach(function (x) { var info = I[x[0]] || ['', '', '']; if (svcState.kind === 'all' || (info[2] !== 'services') === (svcState.kind === 'parts')) cats[info[1] || 'No category'] = 1; });
+    var opt = function (v, t, cur) { return '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' + esc(t) + '</option>'; };
+    box.innerHTML = '<div class="skuc"><input id="svci-q" type="search" placeholder="Search item number or name" value="' + esc(svcState.q) + '">' +
+      '<select id="svci-k">' + [['parts', 'Parts and accessories'], ['labour', 'Labour and charges'], ['all', 'Everything']].map(function (o) { return opt(o[0], o[1], svcState.kind); }).join('') + '</select>' +
+      '<select id="svci-c">' + opt('', 'All categories', svcState.cat) + Object.keys(cats).sort().map(function (c) { return opt(c, c, svcState.cat); }).join('') + '</select>' +
+      '<select id="svci-s">' + [['units', 'Most units'], ['sales', 'Most sales'], ['up', 'Biggest rise in units'], ['down', 'Biggest fall in units']].map(function (o) { return opt(o[0], o[1], svcState.sort); }).join('') + '</select></div>' +
+      '<p class="sub skut">' + (svcState.all || rows.length <= 25 ? 'All ' + num(rows.length) + ' items' : 'Top 25 of ' + num(rows.length) + ' items') + ', ' + esc(S.year) + ' so far against the same days last year</p>' +
+      '<div class="tw mtable"><table><thead><tr><th class="r hide-s">#</th><th class="hide-s">Item number</th><th>Item</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th>' +
+      '<th class="r">Sales</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Orders</th></tr></thead><tbody>' +
+      shown.map(function (r, i) {
+        return '<tr><td class="r sub hide-s">' + (i + 1) + '</td><td class="sku hide-s">' + esc(r.sku) + '</td><td class="inm" title="' + esc(r.name) + '"><span class="nm2">' + esc(r.name) + '</span><span class="sub">' + esc(r.cat) + '</span><span class="sub only-s">' + esc(r.sku) + '</span></td>' +
+          '<td class="r"><b>' + num(r.u) + '</b></td><td class="r">' + num(r.lu) + '</td><td class="r">' + chgC(r.u, r.lu) + '</td>' +
+          '<td class="r">' + dol(r.s) + '</td><td class="r hide-s">' + dol(r.ls) + '</td><td class="r hide-s">' + chgC(r.s, r.ls) + '</td>' +
+          '<td class="r hide-s">' + (r.u ? dol(Math.round(r.s / r.u)) : '–') + '</td><td class="r hide-s">' + num(r.o) + '</td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      (rows.length > shown.length ? '<button class="more" id="svci-more">Show all ' + num(rows.length) + '</button>' : '');
+    var re = function () { svcState.all = false; svcTable(S); };
+    $('svci-q').addEventListener('input', function () { svcState.q = this.value; var pos = this.selectionStart; re(); var el = $('svci-q'); el.focus(); el.setSelectionRange(pos, pos); });
+    $('svci-c').addEventListener('change', function () { svcState.cat = this.value; re(); });
+    $('svci-k').addEventListener('change', function () { svcState.kind = this.value; svcState.cat = ''; re(); });
+    $('svci-s').addEventListener('change', function () { svcState.sort = this.value; re(); });
+  }
   // A % change, coloured: green up, red down
   function chgC(a, b) {
     if (a == null || b == null) return '–';
@@ -4129,7 +4246,7 @@ var SNAP = __SNAPSHOT_JSON__;
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
-    figures(m); trend(m); quoteMix(m); units(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    figures(m); trend(m); quoteMix(m); units(m); svcItems(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
     buildJump();
     svcKind = m.kind === 'service';
     if (svcKind) svcWords(document.body);
@@ -4200,7 +4317,7 @@ var SNAP = __SNAPSHOT_JSON__;
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
 
   // ---- Jump to a section; the one on screen is marked
-  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-units': 'Units', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
+  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-units': 'Units', 's-svcitems': 'Parts sold', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
     's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
   function buildJump() {
     $('vp-name').textContent = sel.value;
