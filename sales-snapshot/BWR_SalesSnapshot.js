@@ -125,7 +125,8 @@
  * Version 10.3 — Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
  * against the same days last year, split into parts and accessories / labour and charges. Needs the SO Type "Service
  * Work Order" in the sales order lines report; until then the section says so. Service lines stay out of the showroom
- * units. 10.4: the Units sold chart shows last year as a slim bar beside each month (numbers sit on their own bar,
+ * units. 10.6: Customer lookup — profiles matched from orders, tasks and order lines (bwrBuildProfiles(), nightly
+ * at 3 AM, kept in the cache with a copy in BWR_PROFILES); the page searches by name or SO number. 10.4: the Units sold chart shows last year as a slim bar beside each month (numbers sit on their own bar,
  * the change is under the month); Month by month adds Sales and the Fully Invoiced SO Total with last year. 10.3.1: on Service orders, a PROMO line sold at a price (Early Bird offer) counts as a service, and a line with
  * no category that is not a visit, labour or a fee counts as a part. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
  *
@@ -137,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.5.1 · 2026-12-15';
+const BWR_VERSION = '10.6 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -156,7 +157,9 @@ const BWR = {
   MAX_ITEMS_PAGE: 200,             // orders listed under "Orders to chase" on the page (it shows 15, then "Show all")
   MAX_ITEMS_EMAIL: 5,              // ...and in the email
   MAX_BREAKDOWN: 12,
-  MAX_SVC_SKUS: 300,               // items listed in Service's "Parts and accessories sold"
+  MAX_SVC_SKUS: 300,
+  PROFILE_FORMAT: 1, PROFILE_BUCKETS: 200,  // customer profiles, spread over 200 cache entries
+  PROFILE_MAX_ORDERS: 60, PROFILE_MAX_ITEMS: 40, PROFILE_MAX_TASKS: 20,               // items listed in Service's "Parts and accessories sold"
   MAX_SKUS: 250,                   // accessory SKUs per view in "Units sold" (every appliance SKU is always kept)               // stores / reps in the bar chart
   STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
@@ -173,7 +176,7 @@ const BWR = {
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
   TARGET_GROWTH: 0.10,             // Automatic target: the same month last year + 10% (per store, Approved SO Total)
-  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS', items: 'BWR_ITEM_SALES' },
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS', items: 'BWR_ITEM_SALES', soItems: 'BWR_SO_ITEMS', profiles: 'BWR_PROFILES' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
   // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
@@ -212,6 +215,8 @@ const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
 // Sold sales order lines added up per day, SO Type, Sales Rep and item (Approved On, else the order date)
 // Words that mark a Service line with no category as a visit, labour or a fee rather than a part
 const BWR_SVC_LABOUR_RE = /service|clean|labou?r|call|install|gas ?line|gas work|maint|visit|deposit|tax|package|assembl|deliver|promo|offer|discount|note|material|demo|shipping|handling|misc/i;
+const BWR_SO_ITEM_COLS = ['Number', 'Customer', 'Status', 'Type', 'Lines']; // Lines: item~qty~sales~group~name|... (sales before tax)
+const BWR_PROFILE_COLS = ['Key', 'Part', 'Json'];
 const BWR_ITEM_COLS = ['Day', 'SOType', 'Rep', 'Group', 'Category', 'ItemNumber', 'ItemName', 'Qty', 'Revenue', 'Cost', 'Lines', 'InvDay'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
@@ -227,12 +232,13 @@ function bwrSetup() {
   bwrEnsureSheet_(ss, BWR.SHEETS.state, ['Key', 'Value']);
   bwrEnsureSheet_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS);
   ScriptApp.getProjectTriggers()
-    .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit', 'bwrSyncItems'].indexOf(t.getHandlerFunction()) >= 0)
+    .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit', 'bwrSyncItems', 'bwrBuildProfiles'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('bwrSyncFromReports').timeBased().everyDays(1).atHour(1).inTimezone(BWR.TZ).create();
   if (PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.items)) {
     ScriptApp.newTrigger('bwrSyncItems').timeBased().everyDays(1).atHour(2).inTimezone(BWR.TZ).create();
   }
+  ScriptApp.newTrigger('bwrBuildProfiles').timeBased().everyDays(1).atHour(3).inTimezone(BWR.TZ).create();
   ScriptApp.newTrigger('bwrWeeklyCheck').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(7).inTimezone(BWR.TZ).create();
   const removed = bwrRemoveOldTabs_(ss);
   Logger.log(removed.length ? 'Removed old tabs from the Hub: ' + removed.join(', ') : 'No old dashboard tabs to remove.');
@@ -539,7 +545,8 @@ function bwrMarkOptions_(rows) {
   const byCust = {};
   rows.forEach(o => {
     o.OptionChosen = false; o.OptionLead = true; o.Options = 1; o.JobFirst = true; o.ReplacedBy = ''; o.JobId = o.SOId;
-    const k = o.CustomerId ? o.CustomerId + '|' + o.Segment : '';
+    const ck = o.CustomerId || (o.Customer && /^L/.test(String(o.SOId)) ? 'n:' + String(o.Customer).toLowerCase() : '');
+    const k = ck ? ck + '|' + o.Segment : '';
     if (k) (byCust[k] = byCust[k] || []).push(o);
   });
   Object.keys(byCust).forEach(k => {
@@ -1697,6 +1704,7 @@ const BWR_R = {
     Approved: ['SalesOrderApprovedOn', 'Sales Order: Approved On', 'Approved On'],
     OrderDate: ['SalesOrderOrderDate', 'Sales Order: Order Date', 'SalesOrderDateCreated', 'Sales Order: Date Created'],
     Rep: ['SalesOrderSalesRepFullName', 'Sales Order: Sales Rep: Full Name', 'Sales Rep'],
+    Customer: ['SalesOrderCustomerName', 'Sales Order: Customer: Name', 'Customer Name', 'CustomerName'],
     ItemNumber: ['ItemNumber', 'Item: Number', 'Item Number'],
     ItemName: ['ItemName', 'Item: Name', 'Item Name'],
     Category: ['ItemCategory', 'Item: Category', 'Item Category'],
@@ -1963,7 +1971,8 @@ function bwrSyncItems() {
     if (!props.getProperty(BWR_R.PROPS.items)) throw new Error('Set Script Property ' + BWR_R.PROPS.items + ' to the API URL of the sales order lines report.');
     api = new BwrApi_(started + 25 * 60 * 1000);
     const agg = {}, seen = { lines: 0, sold: 0 };
-    bwrEachReportPage_(api, BWR_R.PROPS.items, rows => rows.forEach(r => { seen.lines++; if (bwrItemAggAdd_(agg, r)) seen.sold++; }));
+    const soLines = {};
+    bwrEachReportPage_(api, BWR_R.PROPS.items, rows => rows.forEach(r => { seen.lines++; if (bwrItemAggAdd_(agg, r)) seen.sold++; bwrSoLineAdd_(soLines, r); }));
     if (!seen.sold) throw new Error('The sales order lines report had no sold lines (' + seen.lines + ' lines). Nothing was saved.');
     const out = Object.keys(agg).map(k => agg[k]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
       .map(r => r.slice(0, 7).concat([Math.round(r[7] * 100) / 100, Math.round(r[8] * 100) / 100, Math.round(r[9] * 100) / 100, r[10], r[11]]));
@@ -1974,10 +1983,15 @@ function bwrSyncItems() {
     sh.getRange(2, 12, out.length, 1).setNumberFormat('@');
     sh.getRange(2, 1, out.length, BWR_ITEM_COLS.length).setValues(out);
     n = out.length;
+    // Each order's lines (for customer profiles): BWR_SO_ITEMS, one row per sales order
+    const soRows = bwrSoLineRows_(soLines), sh2 = bwrEnsureSheet_(ss, BWR.SHEETS.soItems, BWR_SO_ITEM_COLS);
+    sh2.getRange(1, 1, 1, BWR_SO_ITEM_COLS.length).setValues([BWR_SO_ITEM_COLS]);
+    if (sh2.getLastRow() > 1) sh2.getRange(2, 1, sh2.getLastRow() - 1, BWR_SO_ITEM_COLS.length).clearContent();
+    if (soRows.length) { sh2.getRange(2, 1, soRows.length, BWR_SO_ITEM_COLS.length).setNumberFormat('@'); sh2.getRange(2, 1, soRows.length, BWR_SO_ITEM_COLS.length).setValues(soRows); }
     if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'bwrSyncItems')) {
       ScriptApp.newTrigger('bwrSyncItems').timeBased().everyDays(1).atHour(2).inTimezone(BWR.TZ).create();
     }
-    msg = 'Item sales: ' + seen.lines + ' lines read, ' + seen.sold + ' sold, saved as ' + n + ' rows | API calls ' + api.calls;
+    msg = 'Item sales: ' + seen.lines + ' lines read, ' + seen.sold + ' sold, saved as ' + n + ' rows; ' + soRows.length + ' orders with their lines | API calls ' + api.calls;
     try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
     catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
     Logger.log(msg);
@@ -2062,6 +2076,223 @@ function bwrReadItems_(ss) {
     Day: bwrIsDate_(r[0]) ? bwrDay_(r[0]) : String(r[0]).slice(0, 10), SOType: String(r[1]), Rep: String(r[2]), Group: String(r[3]),
     Category: String(r[4]), ItemNumber: String(r[5]), ItemName: String(r[6]), Qty: Number(r[7]) || 0, Revenue: Number(r[8]) || 0,
     Cost: Number(r[9]) || 0, Lines: Number(r[10]) || 0, InvDay: bwrIsDate_(r[11]) ? bwrDay_(r[11]) : String(r[11] || '').slice(0, 10) }));
+}
+
+/** Adds one report line to soLines: {number: {c: customer, s: status, t: type, l: {item: [qty, sales]}}}. */
+function bwrSoLineAdd_(soLines, row) {
+  const F = BWR_R.ITEM, idx = bwrRIndex_(row), text = f => bwrRText_(bwrRGet_(idx, F[f]));
+  const num = text('Number');
+  if (!num) return;
+  const name = text('ItemName'), group = bwrItemGroup_(text('Category'), name);
+  const o = soLines[num] || (soLines[num] = { c: text('Customer'), s: text('Status'), t: text('Type'), l: {} });
+  if (!group) return; // notes
+  const item = (text('ItemNumber') || name.slice(0, 40)).replace(/[~|]/g, '-');
+  const q = bwrRMoney_(bwrRGet_(idx, F.Qty)), price = bwrRMoney_(bwrRGet_(idx, F.Price));
+  const x = o.l[item] || (o.l[item] = [0, 0, group, name.replace(/â€[\u0080-\u00ff\ufffd]?/g, '"').replace(/[~|\ufffd]/g, ' ').slice(0, 60)]);
+  x[0] += q; x[1] += q * price;
+}
+/** soLines as BWR_SO_ITEMS rows (a cell holds 50,000 characters: very long orders keep their biggest lines). */
+function bwrSoLineRows_(soLines) {
+  return Object.keys(soLines).map(num => {
+    const o = soLines[num];
+    let lines = Object.keys(o.l).map(k => [k, o.l[k][0], o.l[k][1], o.l[k][2], o.l[k][3]]).sort((a, b) => Math.abs(b[2]) - Math.abs(a[2]))
+      .map(x => x[0] + '~' + Math.round(x[1] * 100) / 100 + '~' + Math.round(x[2] * 100) / 100 + '~' + x[3] + '~' + x[4]).join('|');
+    if (lines.length > 45000) lines = lines.slice(0, 45000).replace(/\|[^|]*$/, '');
+    return [num, o.c, o.s, o.t, lines];
+  });
+}
+/** BWR_SO_ITEMS as {number: {c, s, t, l: [[item, qty, sales]]}}. */
+function bwrReadSoItems_(ss) {
+  const sh = ss.getSheetByName(BWR.SHEETS.soItems), out = {};
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, BWR_SO_ITEM_COLS.length).getValues().forEach(r => {
+    if (!r[0]) return;
+    out[String(r[0])] = { c: String(r[1]), s: String(r[2]), t: String(r[3]),
+      l: String(r[4] || '').split('|').filter(Boolean).map(x => { const p = x.split('~'); return [p[0], Number(p[1]) || 0, Number(p[2]) || 0, p[3] || '', p[4] || '']; }) };
+  });
+  return out;
+}
+
+/* =========================================================================
+ * Customer profiles: every order, quote, item bought, service visit and task of one customer, matched by Customer ID
+ * (orders and tasks) and by SO number (order lines). Built nightly by bwrBuildProfiles() into the script cache, with
+ * a copy in the Hub tab BWR_PROFILES for when the cache has expired. The page searches them by name or SO number.
+ * ========================================================================= */
+
+/** The key a customer is filed under: its Striven Customer ID, else its name. */
+function bwrCustKey_(id, name) {
+  return id ? String(id) : name ? 'n:' + String(name).trim().toLowerCase() : '';
+}
+function bwrHash_(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return Math.abs(h); }
+
+/**
+ * All profiles, from the Hub data (pure: no sheet or API calls). Returns {index, numbers, buckets}:
+ *  index: [[key, name, orders, last, lifetime]], newest activity first; numbers: {SO number: key};
+ *  buckets: {0..PROFILE_BUCKETS-1: {key: profile}}.
+ */
+function bwrBuildProfiles_(inputs, soItems, asOf) {
+  asOf = asOf || bwrToday_();
+  const rows = bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts);
+  const raw = {}; inputs.orders.forEach(o => { raw[String(o.SOId)] = o; });
+  const names = {}; (inputs.items || []).forEach(t => { if (!names[t.ItemNumber]) names[t.ItemNumber] = [t.ItemName, t.Group]; });
+  const byCust = {}, numbers = {};
+  rows.forEach(o => {
+    const k = bwrCustKey_(o.CustomerId, o.Customer);
+    if (!k) return;
+    (byCust[k] = byCust[k] || []).push(o);
+    if (o.Number) numbers[o.Number] = k;
+  });
+  const tasksBy = {};
+  // Tasks belong to the customer of their sales order (most carry no customer of their own), else to their customer
+  const bySo = {}; rows.forEach(o => { bySo[String(o.SOId)] = bwrCustKey_(o.CustomerId, o.Customer); });
+  (inputs.opts.jobTasks || []).forEach(t => {
+    const k = bySo[String(t.SOId || '')] || numbers[String(t.SONumber || '')] || bwrCustKey_(t.CustomerId, t.Customer);
+    if (k) (tasksBy[k] = tasksBy[k] || []).push(t);
+  });
+  const sold = o => !!o.ApprovedDate && Number(o.StatusId) !== BWR.STATUS.LOST;
+  const days = (a, b) => a && b ? Math.round((Date.parse(b) - Date.parse(a)) / 864e5) : null;
+  const avg = a => { const v = a.filter(x => x != null && x >= 0); return v.length ? Math.round(10 * v.reduce((s, x) => s + x, 0) / v.length) / 10 : null; };
+  const index = [], buckets = {};
+  Object.keys(byCust).forEach(k => {
+    const list = byCust[k].sort((a, b) => (b.DateCreated || '') < (a.DateCreated || '') ? -1 : 1);
+    const first = list[list.length - 1], name = list.find(o => o.Customer) ? list.find(o => o.Customer).Customer : '(no name)';
+    const won = list.filter(sold), sales = won.filter(o => o.Segment !== 'service'), svc = won.filter(o => o.Segment === 'service');
+    const jobs = list.filter(o => o.Segment !== 'service' && o.JobFirst !== false);
+    const openQ = list.filter(o => o.OpenQuote && !o.Closed && o.OptionChosen !== true && !o.ReplacedBy);
+    const notInv = won.filter(o => !o.Closed && !o.InvoicedDate);
+    let balance = 0; list.forEach(o => { const b = Number((raw[o.SOId] || {}).Balance); if (b > 0) balance += b; });
+    // Items: bought on sold orders, and quoted on open quotes but not bought
+    const bought = {}, quoted = {};
+    const addLines = (o, into) => ((soItems[o.Number] || {}).l || []).forEach(x => {
+      const g = x[3] || (names[x[0]] || [])[1] || '';
+      if (g === 'discount') return;
+      if (!names[x[0]] && x[4]) names[x[0]] = [x[4], g];
+      const y = into[x[0]] || (into[x[0]] = [x[0], 0, 0, 0]);
+      y[1] += x[1]; y[2] += x[2]; y[3]++;
+    });
+    won.forEach(o => addLines(o, bought));
+    openQ.forEach(o => addLines(o, quoted));
+    Object.keys(quoted).forEach(i => { if (bought[i]) delete quoted[i]; });
+    const fmtItems = (m, n) => Object.keys(m).map(i => m[i]).sort((a, b) => b[2] - a[2]).slice(0, n)
+      .map(x => [x[0], ((names[x[0]] || [])[0] || '').slice(0, 70), Math.round(x[1] * 100) / 100, Math.round(x[2]), (names[x[0]] || [])[1] || 'services']);
+    // Service: visits, the last clean / annual service and when the next one is due
+    const cleanOn = svc.filter(o => ((soItems[o.Number] || {}).l || []).some(x => /clean|annual|maint/i.test(x[0] + ' ' + ((names[x[0]] || [])[0] || ''))))
+      .map(o => o.ServicedDate || o.ApprovedDate || o.DateCreated).filter(Boolean).sort();
+    const lastClean = cleanOn[cleanOn.length - 1] || '';
+    const tasks = (tasksBy[k] || []).slice().sort((a, b) => String(b.StartDate || b.CreatedOn || '') < String(a.StartDate || a.CreatedOn || '') ? -1 : 1);
+    const openTasks = tasks.filter(t => !/done|complete|cancel/i.test(String(t.Status || '')));
+    const last = list.map(o => [o.DateCreated, o.ApprovedDate, o.InvoicedDate, o.WorkDate]).reduce((a, b) => a.concat(b), [])
+      .concat(tasks.map(t => t.CompletedDate || '')).filter(d => d && d <= asOf).sort().pop() || '';
+    const sum = a => Math.round(a.reduce((s, o) => s + Number(o.Total || 0), 0));
+    const flags = [];
+    if (openQ.length) flags.push(['quote', openQ.length + ' open quote' + (openQ.length > 1 ? 's' : '') + ', ' + bwrUsd_(sum(openQ))]);
+    if (notInv.length) flags.push(['work', notInv.length + ' approved, not Fully Invoiced: ' + bwrUsd_(sum(notInv))]);
+    if (balance > 1) flags.push(['owe', bwrUsd_(balance) + ' owing']);
+    if (openTasks.length) flags.push(['task', openTasks.length + ' open task' + (openTasks.length > 1 ? 's' : '')]);
+    if (lastClean) { const due = bwrAddDays_(lastClean, 365); flags.push([due <= asOf ? 'due' : 'ok', 'Annual service ' + (due <= asOf ? 'due since ' : 'next due ') + bwrNice_(due)]); }
+    const p = {
+      closeRate: null, k: k, id: list[0].CustomerId || '', name: name, since: first.DateCreated || '', last: last,
+      stores: bwrTally_(list.map(o => o.Unit)), reps: bwrTally_(list.map(o => o.Rep).filter(Boolean)),
+      n: { orders: list.length, jobs: jobs.length, won: sales.length, svc: svc.length, openQ: openQ.length },
+      usd: { sales: sum(sales), svc: sum(svc), invoiced: sum(won.filter(o => o.InvoicedDate)), openQ: sum(openQ), notInv: sum(notInv), balance: Math.round(balance) },
+      jobsWon: jobs.filter(o => sold(o) || list.some(x => x.JobId === o.JobId && sold(x))).length,
+      timing: { toApproved: avg(sales.map(o => o.ApprovedReal ? days(o.DateCreated, o.ApprovedDate) : null)),
+        toWork: avg(won.map(o => days(o.ApprovedDate, o.WorkDate))), toInvoiced: avg(won.map(o => days(o.WorkDate || o.ApprovedDate, o.InvoicedDate))) },
+      flags: flags, lastClean: lastClean,
+      // [number, id, type, status, created, approved, work done, invoiced, total, unit, rep, segment, open quote]
+      orders: list.slice(0, BWR.PROFILE_MAX_ORDERS).map(o => [o.Number, o.SOId, o.Type, String((raw[o.SOId] || {}).Status || ''), o.DateCreated || '', o.ApprovedDate || '',
+        o.WorkDate || '', o.InvoicedDate || '', Math.round(Number(o.Total || 0)), o.Unit, o.Rep, o.Segment, openQ.indexOf(o) >= 0 ? 1 : 0]),
+      bought: fmtItems(bought, BWR.PROFILE_MAX_ITEMS), quoted: fmtItems(quoted, 15),
+      // [type, status, start, done, SO number, assigned to]
+      tasks: openTasks.concat(tasks.filter(t => openTasks.indexOf(t) < 0)).slice(0, BWR.PROFILE_MAX_TASKS)
+        .map(t => [t.TaskType || t.Kind || '', t.Status || '', t.StartDate || '', t.CompletedDate || '', t.SONumber || '', t.AssignedTo || '']),
+    };
+    p.closeRate = jobs.length ? Math.round(100 * p.jobsWon / jobs.length) : null;
+    const b = bwrHash_(k) % BWR.PROFILE_BUCKETS;
+    (buckets[b] = buckets[b] || {})[k] = p;
+    index.push([k, name, list.length, last, p.usd.sales + p.usd.svc]);
+  });
+  index.sort((a, b) => (b[3] || '') < (a[3] || '') ? -1 : (b[3] || '') > (a[3] || '') ? 1 : 0);
+  return { index: index, numbers: numbers, buckets: buckets };
+}
+/** [[value, count]] most first. */
+function bwrTally_(a) {
+  const m = {}; a.forEach(x => { if (x) m[x] = (m[x] || 0) + 1; });
+  return Object.keys(m).map(x => [x, m[x]]).sort((p, q) => q[1] - p[1]);
+}
+
+/** Saves a long string under key: cache (in pieces) and, with sheetRows, as rows for BWR_PROFILES. */
+function bwrPutLong_(cache, key, str, sheetRows) {
+  const parts = {}; let n = 0;
+  for (let i = 0; i < str.length; i += 30000) parts[key + '_' + (n++)] = str.slice(i, i + 30000);
+  parts[key + '_N'] = String(n);
+  try { cache.putAll(parts, BWR.SNAPSHOT.cacheSecs); } catch (e) { /* the sheet copy still has it */ }
+  if (sheetRows) for (let i = 0, j = 0; i < str.length; i += 45000, j++) sheetRows.push([key, j, str.slice(i, i + 45000)]);
+}
+/** Reads what bwrPutLong_ saved: from the cache, else from BWR_PROFILES (and puts it back in the cache). */
+function bwrGetLong_(key) {
+  const cache = CacheService.getScriptCache(), n = Number(cache.get(key + '_N') || 0);
+  if (n) {
+    const keys = []; for (let i = 0; i < n; i++) keys.push(key + '_' + i);
+    const got = cache.getAll(keys);
+    if (keys.every(x => got[x] != null)) return keys.map(x => got[x]).join('');
+  }
+  const sh = SpreadsheetApp.openById(BWR.SHEET_ID).getSheetByName(BWR.SHEETS.profiles);
+  if (!sh || sh.getLastRow() < 2) return '';
+  const keysCol = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues();
+  const at = []; keysCol.forEach((r, i) => { if (String(r[0]) === key) at.push(i + 2); });
+  if (!at.length) return '';
+  const str = sh.getRange(at[0], 2, at[at.length - 1] - at[0] + 1, 2).getValues().sort((a, b) => a[0] - b[0]).map(r => String(r[1])).join('');
+  bwrPutLong_(cache, key, str, null);
+  return str;
+}
+
+/** Builds every customer profile and saves them (cache + Hub tab BWR_PROFILES). Runs nightly at 3 AM. */
+function bwrBuildProfiles() {
+  const started = Date.now();
+  let ok = true, msg = '', n = 0;
+  try {
+    const ss = SpreadsheetApp.openById(BWR.SHEET_ID), inputs = bwrLoadModelInputs_(ss);
+    const P = bwrBuildProfiles_(inputs, bwrReadSoItems_(ss), bwrToday_());
+    const cache = CacheService.getScriptCache(), rows = [];
+    bwrPutLong_(cache, 'BWR_CPX', JSON.stringify({ v: BWR.PROFILE_FORMAT, built: bwrNowStamp_(), index: P.index, numbers: P.numbers }), rows);
+    for (let b = 0; b < BWR.PROFILE_BUCKETS; b++) bwrPutLong_(cache, 'BWR_CP' + b, JSON.stringify(P.buckets[b] || {}), rows);
+    const sh = bwrEnsureSheet_(ss, BWR.SHEETS.profiles, BWR_PROFILE_COLS);
+    if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, BWR_PROFILE_COLS.length).clearContent();
+    sh.getRange(2, 1, rows.length, BWR_PROFILE_COLS.length).setNumberFormat('@');
+    sh.getRange(2, 1, rows.length, BWR_PROFILE_COLS.length).setValues(rows);
+    n = P.index.length;
+    if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'bwrBuildProfiles')) {
+      ScriptApp.newTrigger('bwrBuildProfiles').timeBased().everyDays(1).atHour(3).inTimezone(BWR.TZ).create();
+    }
+    msg = 'Customer profiles: ' + n + ' customers, ' + Object.keys(P.numbers).length + ' sales orders matched, ' + rows.length + ' saved pieces';
+    Logger.log(msg);
+  } catch (e) {
+    ok = false; msg = String(e && e.message || e); throw e;
+  } finally {
+    bwrLog_('bwrBuildProfiles', ok, msg, 0, n, (Date.now() - started) / 1000);
+  }
+}
+
+/** For the page: customers whose name has every word typed, or whose SO number was typed. Up to 12. */
+function bwrFindCustomers(q) {
+  const X = JSON.parse(bwrGetLong_('BWR_CPX') || 'null');
+  if (!X) return { error: 'Customer profiles are not built yet: run bwrBuildProfiles() once.' };
+  return bwrFindIn_(X, q);
+}
+function bwrFindIn_(X, q) {
+  q = String(q || '').trim().toLowerCase();
+  if (q.length < 2) return { list: [] };
+  const num = q.replace(/^#|^so\s*/, ''), byNum = X.numbers[num];
+  const words = q.split(/\s+/);
+  const list = X.index.filter(r => r[0] === byNum || words.every(w => String(r[1]).toLowerCase().indexOf(w) >= 0)).slice(0, 12);
+  return { list: list, built: X.built };
+}
+/** For the page: one customer's profile, with the Striven link patterns. */
+function bwrCustomerProfile(key) {
+  const b = bwrHash_(String(key)) % BWR.PROFILE_BUCKETS;
+  const all = JSON.parse(bwrGetLong_('BWR_CP' + b) || '{}');
+  return all[key] ? { p: all[key], links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') } } : { error: 'That customer was not found. Profiles are rebuilt every night.' };
 }
 
 /**
@@ -2804,6 +3035,14 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
   .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
   .seg button[disabled] { opacity: .45; cursor: not-allowed; }
+  .csrch { position: relative; max-width: 640px; } .csrch input { width: 100%; font: inherit; font-size: 15px; padding: 10px 14px; border: 1px solid #C9D3D2; border-radius: 8px; background: #fff; }
+  .clist { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  .cpick { text-align: left; font: inherit; background: #fff; border: 1px solid var(--rule); border-radius: 8px; padding: 8px 12px; cursor: pointer; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .cpick:hover { border-color: var(--iron); } .cpick span { color: var(--ink-3); font-size: 13px; }
+  .cprof { margin-top: 14px; } .chead h3 { margin: 0 0 2px; font-size: 22px; } .cflags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 12px; }
+  .cf { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 99px; background: #E4E9E8; color: var(--ink-2); }
+  .cf.quote { background: #F3E6C9; color: #7A5A12; } .cf.work { background: #DCE7F0; color: #2F5574; } .cf.owe, .cf.due { background: #F4D9D4; color: #8E2F22; } .cf.ok { background: #DDEBDD; color: #2F6B36; }
+  .ctime { margin: 10px 0 6px; } #cust-prof th, #cust-prof td { padding-left: 14px; } #cust-prof th:first-child, #cust-prof td:first-child { padding-left: 0; } #cust-prof td.r, #cust-prof th.r { white-space: nowrap; } #cust-prof td.sku { white-space: nowrap; font-size: 12.5px; color: var(--ink-2); }
   .mgrid table { width: 100%; border-collapse: collapse; }
   .mgrid th, .mgrid td { white-space: nowrap; padding: 8px 14px; }
   .mgrid .gt { background: rgba(255,255,255,.55); }
@@ -3030,6 +3269,12 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 </header>
 
 <main class="wrap">
+  <section class="sec" id="s-cust" data-nosvc>
+    <div class="rail"><h2>Customer lookup</h2>
+      <p class="say">Type a customer’s name or an SO number to see everything about them: orders and quotes, what they bought, service, tasks and what is still open.</p></div>
+    <div><div class="csrch"><input id="cust-q" type="search" placeholder="Customer name or SO number" autocomplete="off" aria-label="Find a customer"><div id="cust-list" class="clist"></div></div>
+      <div id="cust-prof"></div></div>
+  </section>
   <section class="sec" id="s-trend">
     <div class="rail"><h2 id="trend-title">The last 6 months</h2>
       <p class="say" id="trend-say"></p>
@@ -4013,6 +4258,73 @@ var SNAP = __SNAPSHOT_JSON__;
     $('svci-k').addEventListener('change', function () { svcState.kind = this.value; svcState.cat = ''; re(); });
     $('svci-s').addEventListener('change', function () { svcState.sort = this.value; re(); });
   }
+  // ---- Customer lookup: the server finds customers and sends one profile at a time (built nightly, kept in the cache)
+  function srv(fn, arg, ok) {
+    if (window.google && google.script && google.script.run) {
+      google.script.run.withSuccessHandler(function (r) { ok(r || {}); }).withFailureHandler(function (e) { ok({ error: String(e && e.message || e) }); })[fn](arg);
+    } else if (window.BWR_MOCK) setTimeout(function () { ok(BWR_MOCK[fn](arg) || {}); }, 30);
+    else ok({ error: 'Customer lookup works on the published page.' });
+  }
+  var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function dS(d) { return d ? MON[Number(d.slice(5, 7)) - 1] + ' ' + Number(d.slice(8, 10)) + ', ' + d.slice(0, 4) : '–'; }
+  var custT = null, custSeq = 0;
+  $('cust-q').addEventListener('input', function () { var q = this.value; clearTimeout(custT); custT = setTimeout(function () { findCust(q); }, 250); });
+  $('cust-q').addEventListener('keydown', function (e) { if (e.key === 'Enter') { var b = document.querySelector('#cust-list .cpick'); if (b) b.click(); } });
+  function findCust(q) {
+    var box = $('cust-list'), seq = ++custSeq;
+    if (q.trim().length < 2) { box.innerHTML = ''; return; }
+    box.innerHTML = '<p class="sub">Searching…</p>';
+    srv('bwrFindCustomers', q, function (r) {
+      if (seq !== custSeq) return;
+      if (r.error) { box.innerHTML = '<p class="sub">' + esc(r.error) + '</p>'; return; }
+      box.innerHTML = r.list.length ? r.list.map(function (c) {
+        return '<button class="cpick" data-k="' + esc(c[0]) + '"><b>' + esc(c[1]) + '</b><span>' + num(c[2]) + ' order' + (c[2] === 1 ? '' : 's') + ' · last ' + dS(c[3]) + ' · ' + usd(c[4]) + '</span></button>';
+      }).join('') : '<p class="sub">No customer matches “' + esc(q) + '”.</p>';
+    });
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('.cpick');
+    if (!b) return;
+    $('cust-list').innerHTML = '';
+    $('cust-prof').innerHTML = '<p class="sub">Loading…</p>';
+    srv('bwrCustomerProfile', b.getAttribute('data-k'), function (r) {
+      if (r.error) { $('cust-prof').innerHTML = '<p class="sub">' + esc(r.error) + '</p>'; return; }
+      custProfile(r.p, r.links || SNAP.links || {});
+    });
+  });
+  function custProfile(p, links) {
+    var link = function (pat, id, t) { return pat && id ? '<a href="' + esc(pat.replace('{id}', encodeURIComponent(id))) + '" target="_blank" rel="noopener">' + t + '</a>' : t; };
+    var U = p.usd, N = p.n, T = p.timing;
+    var tile = function (l, v, w) { return '<div class="qt"><span class="l">' + l + '</span><b>' + v + '</b>' + (w ? '<span class="w">' + w + '</span>' : '') + '</div>'; };
+    var dd = function (v) { return v == null ? '–' : v + ' day' + (v === 1 ? '' : 's'); };
+    var h = '<div class="cprof"><div class="chead"><h3>' + link(links.customer, p.id, esc(p.name)) + '</h3><p class="sub">Customer since ' + dS(p.since) + ' · last activity ' + dS(p.last) +
+      (p.stores.length ? ' · ' + p.stores.slice(0, 3).map(function (x) { return esc(x[0]); }).join(', ') : '') +
+      (p.reps.length ? ' · Sales Rep ' + p.reps.slice(0, 2).map(function (x) { return esc(x[0]); }).join(', ') : '') + '</p>' +
+      (p.flags.length ? '<div class="cflags">' + p.flags.map(function (f) { return '<span class="cf ' + f[0] + '">' + esc(f[1]) + '</span>'; }).join('') + '</div>' : '') + '</div>' +
+      '<div class="qtiles">' + tile('Sales, approved', usd(U.sales), num(N.won) + ' approved order' + (N.won === 1 ? '' : 's') + (N.jobs ? ' · ' + num(p.jobsWon) + ' of ' + num(N.jobs) + ' jobs won (' + p.closeRate + '%)' : '')) +
+      tile('Service', usd(U.svc), num(N.svc) + ' service order' + (N.svc === 1 ? '' : 's') + (p.lastClean ? ' · last clean ' + dS(p.lastClean) : '')) +
+      tile('Fully Invoiced', usd(U.invoiced), U.notInv ? usd(U.notInv) + ' approved, not yet invoiced' : 'nothing waiting') +
+      tile('Open quotes', usd(U.openQ), num(N.openQ) + ' open' + (U.balance > 1 ? ' · ' + usd(U.balance) + ' owing' : '')) + '</div>' +
+      '<p class="sub ctime">On average: quote to Approved ' + dd(T.toApproved) + ' · Approved to install/delivery/service ' + dd(T.toWork) + ' · to Fully Invoiced ' + dd(T.toInvoiced) + '</p>';
+    var orders = '<div class="tw mtable"><table><thead><tr><th>SO</th><th class="hide-s">SO Type</th><th>Status</th><th class="r">Created</th><th class="r hide-s">Approved</th><th class="r hide-s">Work done</th><th class="r hide-s">Fully Invoiced</th><th class="r">SO Total</th><th class="hide-s">Store · Sales Rep</th></tr></thead><tbody>' +
+      p.orders.map(function (o) {
+        return '<tr><td>' + link(links.order, o[1], esc(o[0])) + '</td><td class="hide-s">' + esc(o[2]) + '</td><td>' + esc(o[3]) + (o[12] ? ' <span class="cf quote">open</span>' : '') + '</td><td class="r">' + dS(o[4]) +
+          '</td><td class="r hide-s">' + dS(o[5]) + '</td><td class="r hide-s">' + dS(o[6]) + '</td><td class="r hide-s">' + dS(o[7]) + '</td><td class="r">' + dol(o[8]) + '</td><td class="hide-s">' + esc(o[9]) + (o[10] ? ' · ' + esc(o[10]) : '') + '</td></tr>';
+      }).join('') + '</tbody></table></div>' + (N.orders > p.orders.length ? '<p class="sub">The ' + p.orders.length + ' newest of ' + num(N.orders) + ' orders.</p>' : '');
+    var GL = { gas: 'Gas', electric: 'Electric', wood: 'Wood', bbq: 'BBQ', accessories: 'Parts & accessories', services: 'Service & labour' };
+    var items = function (list) {
+      return '<div class="tw mtable"><table><thead><tr><th>Item number</th><th>Item</th><th class="hide-s">Kind</th><th class="r">Qty</th><th class="r">Sales</th></tr></thead><tbody>' + list.map(function (x) {
+        return '<tr><td class="sku">' + esc(x[0]) + '</td><td class="inm">' + esc(x[1]) + '</td><td class="hide-s sub">' + esc(GL[x[4]] || '') + '</td><td class="r">' + num(x[2]) + '</td><td class="r">' + dol(x[3]) + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+    };
+    var tasks = '<div class="tw mtable"><table><thead><tr><th>Task</th><th>Status</th><th class="r">Start</th><th class="r hide-s">Done</th><th class="hide-s">SO</th><th class="hide-s">Assigned to</th></tr></thead><tbody>' +
+      p.tasks.map(function (t) { return '<tr><td>' + esc(t[0]) + '</td><td>' + esc(t[1]) + '</td><td class="r">' + dS(t[2]) + '</td><td class="r hide-s">' + dS(t[3]) + '</td><td class="hide-s">' + esc(t[4]) + '</td><td class="hide-s">' + esc(t[5]) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+    h += fold('cust-orders', 'Orders and quotes (' + num(N.orders) + ')', orders) +
+      (p.bought.length ? fold('cust-bought', 'What they bought (' + p.bought.length + ' items)', items(p.bought)) : '') +
+      (p.quoted.length ? fold('cust-quoted', 'Quoted, not bought yet (' + p.quoted.length + ' items)', items(p.quoted)) : '') +
+      (p.tasks.length ? fold('cust-tasks', 'Tasks (' + p.tasks.length + ')', tasks) : '') + '</div>';
+    $('cust-prof').innerHTML = h;
+  }
   // A % change, coloured: green up, red down
   function chgC(a, b) {
     if (a == null || b == null) return '–';
@@ -4401,7 +4713,7 @@ var SNAP = __SNAPSHOT_JSON__;
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
 
   // ---- Jump to a section; the one on screen is marked
-  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-units': 'Units', 's-svcitems': 'Parts sold', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
+  var JUMP = { 's-cust': 'Customers', 's-trend': 'Trend', 's-quotes': 'Quotes', 's-units': 'Units', 's-svcitems': 'Parts sold', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
     's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
   function buildJump() {
     $('vp-name').textContent = sel.value;
