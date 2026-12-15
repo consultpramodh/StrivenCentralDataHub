@@ -34,6 +34,8 @@
  *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
  *   bwrBackfillHistory()  Once: loads older sales orders from a wider copy of the SO report, so every month has last year.
  *   bwrSyncTransactions() Once, after setting Striven_Transactions_ReportAPI: fills BWR_TRANSACTIONS now (then nightly).
+ *   bwrSyncItems()        Once, after setting Striven_SOItems_ReportAPI: fills BWR_ITEM_SALES (units sold) and adds its own
+ *                         nightly trigger at 2 AM.
  *   bwrSetupTargets()     Optional. Sets up BWR_TARGETS: one row per store per year, for an annual target or another growth %.
  *   doGet()               Serves the page (used by the web app deployment).
  *
@@ -42,6 +44,7 @@
  *   Striven_SOStatus_ReportAPI                 report URL for sales orders (contains the report's access key)
  *   Striven_TasksVsSO_ReportAPI                report URL for tasks (contains the report's access key)
  *   Striven_Transactions_ReportAPI             optional; report URL for payments / receipts / refunds (Collections)
+ *   Striven_SOItems_ReportAPI                  optional; report URL for sales order lines (Units sold); run bwrSyncItems()
  *   Striven_Tasks_ReportAPI                    optional; report URL for every task since 2023, with Type and Date Created
  *                                              (adds "booked" to job timing; read by the nightly sync)
  *   BWR_RECIPIENTS                             comma-separated emails
@@ -123,7 +126,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.0 · 2026-12-15';
+const BWR_VERSION = '10.1 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -157,7 +160,7 @@ const BWR = {
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
   TARGET_GROWTH: 0.10,             // Automatic target: the same month last year + 10% (per store, Approved SO Total)
-  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS' },
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS', items: 'BWR_ITEM_SALES' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
   // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
@@ -193,6 +196,8 @@ const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'Custo
   'StatusId', 'Status', 'InvoiceStatusId', 'DateCreated', 'ApprovedDate', 'InvoicedDate', 'LastUpdated', 'IsChangeOrder', 'ParentId', 'StoreSource', 'DetailSyncedAt', 'NeedsDetail',
   'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError', 'Balance', 'PaidDate', 'PaidSource'];
 const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
+// Sold sales order lines added up per day, SO Type, Sales Rep and item (Approved On, else the order date)
+const BWR_ITEM_COLS = ['Day', 'SOType', 'Rep', 'Group', 'Category', 'ItemNumber', 'ItemName', 'Qty', 'Revenue', 'Cost', 'Lines'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
 
@@ -207,9 +212,12 @@ function bwrSetup() {
   bwrEnsureSheet_(ss, BWR.SHEETS.state, ['Key', 'Value']);
   bwrEnsureSheet_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS);
   ScriptApp.getProjectTriggers()
-    .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit'].indexOf(t.getHandlerFunction()) >= 0)
+    .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit', 'bwrSyncItems'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('bwrSyncFromReports').timeBased().everyDays(1).atHour(1).inTimezone(BWR.TZ).create();
+  if (PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.items)) {
+    ScriptApp.newTrigger('bwrSyncItems').timeBased().everyDays(1).atHour(2).inTimezone(BWR.TZ).create();
+  }
   ScriptApp.newTrigger('bwrWeeklyCheck').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(7).inTimezone(BWR.TZ).create();
   const removed = bwrRemoveOldTabs_(ss);
   Logger.log(removed.length ? 'Removed old tabs from the Hub: ' + removed.join(', ') : 'No old dashboard tabs to remove.');
@@ -734,6 +742,13 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   ctx.unitRows = {};
   all.forEach(o => { (ctx.unitRows[o.Unit] = ctx.unitRows[o.Unit] || []).push(o); });
   ctx.targets = bwrTargetPlan_(inputs.targets || [], ctx.unitRows, dataFrom, asOf);
+  // Item sales with the store of their Sales Rep (the line report has no store), like the orders without a Store column
+  const repStores = inputs.opts.repStores || {}, svcStores = BWR.SERVICE_STORES.map(x => String(x).toLowerCase());
+  ctx.items = (inputs.items || []).map(t => {
+    let st = repStores[String(t.Rep || '').trim().toLowerCase()] || 'Unassigned';
+    if (svcStores.indexOf(String(st).toLowerCase()) >= 0) st = BWR.SERVICE_TEAM_SALES;
+    return Object.assign({ Store: st }, t);
+  });
   const views = bwrViews_(all);
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
@@ -958,6 +973,9 @@ function bwrBuildView_(v, ctx) {
 
   // ---- Customers and options: who was quoted these two weeks, and how many options each job got
   const quoteMix = quoted ? bwrQuoteMix_(v.quoteRows, cur, prev) : null;
+  // Units sold (sales views only: Service Work Orders and online orders are not in the line report)
+  const unitSales = quoted && ctx.items && ctx.items.length
+    ? bwrUnits_(v.kind === 'whole' || v.wide ? ctx.items : ctx.items.filter(t => t.Store === v.name), ctx) : null;
 
   // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
   const qs = st.map(s => quoted ? s.q.created.jobs : s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
@@ -1109,7 +1127,7 @@ function bwrBuildView_(v, ctx) {
     figNote: v.kind === 'whole' ? 'Jobs quoted and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
       'Orders Approved, SO totals and Fully Invoiced count every sales order, split into Sales, Service (Service Work Orders) and Online.' : '',
     figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, timing: timing, chase: chase,
-    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets, quoteMix: quoteMix,
+    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets, quoteMix: quoteMix, units: unitSales,
     openFilter: { seg: v.kind === 'whole' ? null : v.kind === 'online' ? 'online' : v.kind === 'service' ? 'service' : 'sales', store: v.wide || v.kind !== 'sales' ? null : v.name },
   };
 }
@@ -1386,7 +1404,7 @@ function bwrLoadModelInputs_(ss) {
   const kv = bwrReadState_(ss);
   const props = PropertiesService.getScriptProperties();
   const jobTasks = Object.values(bwrReadTable_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, 'TaskId'));
-  return { orders, tasks, targets: bwrReadTargets_(ss), tx: bwrReadTransactions_(ss), opts: {
+  return { orders, tasks, targets: bwrReadTargets_(ss), tx: bwrReadTransactions_(ss), items: bwrReadItems_(ss), opts: {
     jobTasks: jobTasks,
     scanStart: kv.scanStart || '',
     historyFrom: kv.historyFrom || '',
@@ -1636,7 +1654,21 @@ function bwrLog_(caller, ok, msg, calls, rows, secs) {
 
 const BWR_R = {
   PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI', history: 'Striven_SOStatus_History_ReportAPI',
-    tx: 'Striven_Transactions_ReportAPI', tasksAll: 'Striven_Tasks_ReportAPI' },
+    tx: 'Striven_Transactions_ReportAPI', tasksAll: 'Striven_Tasks_ReportAPI', items: 'Striven_SOItems_ReportAPI' },
+  ITEM: {
+    Number: ['SalesOrderNumber', 'Sales Order: Number', 'SO_Number'],
+    Type: ['SalesOrderType', 'Sales Order: Type', 'SO_Type'],
+    Status: ['SalesOrderStatus', 'Sales Order: Status', 'SO_Status'],
+    Approved: ['SalesOrderApprovedOn', 'Sales Order: Approved On', 'Approved On'],
+    OrderDate: ['SalesOrderOrderDate', 'Sales Order: Order Date', 'SalesOrderDateCreated', 'Sales Order: Date Created'],
+    Rep: ['SalesOrderSalesRepFullName', 'Sales Order: Sales Rep: Full Name', 'Sales Rep'],
+    ItemNumber: ['ItemNumber', 'Item: Number', 'Item Number'],
+    ItemName: ['ItemName', 'Item: Name', 'Item Name'],
+    Category: ['ItemCategory', 'Item: Category', 'Item Category'],
+    Qty: ['Quantity', 'Qty'],
+    Cost: ['ItemCost', 'Item Cost', 'Cost'],
+    Price: ['ItemPrice', 'Item Price', 'Price'],
+  },
   TX: {
     Type: ['Type', 'Transaction Type', 'TransactionType'],
     Number: ['Number', 'Transaction Number', 'Reference'],
@@ -1861,6 +1893,174 @@ function bwrSyncTransactions_(api, ss) {
   sh.getRange(2, 5, out.length, 1).setNumberFormat('@');
   sh.getRange(2, 1, out.length, BWR_TX_COLS.length).setValues(out);
   return out.length;
+}
+
+/**
+ * Units sold: copies Striven's sales order line report into the Hub tab BWR_ITEM_SALES, added up per day, SO Type,
+ * Sales Rep and item, for sold orders only (Approved, In Progress, Completed). Put the report's API URL in Script
+ * Property Striven_SOItems_ReportAPI, then run this once: it fills the tab, refreshes the page and adds its own
+ * nightly trigger (2 AM, after the 1 AM sync). The report is large, so it runs on its own.
+ */
+function bwrSyncItems() {
+  const started = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(60000)) { Logger.log('A sync is running. Try again in a few minutes.'); return; }
+  let api = null, ok = true, msg = '', n = 0;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (!props.getProperty(BWR_R.PROPS.items)) throw new Error('Set Script Property ' + BWR_R.PROPS.items + ' to the API URL of the sales order lines report.');
+    api = new BwrApi_(started + 25 * 60 * 1000);
+    const agg = {}, seen = { lines: 0, sold: 0 };
+    bwrEachReportPage_(api, BWR_R.PROPS.items, rows => rows.forEach(r => { seen.lines++; if (bwrItemAggAdd_(agg, r)) seen.sold++; }));
+    if (!seen.sold) throw new Error('The sales order lines report had no sold lines (' + seen.lines + ' lines). Nothing was saved.');
+    const out = Object.keys(agg).map(k => agg[k]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+      .map(r => r.slice(0, 7).concat([Math.round(r[7] * 100) / 100, Math.round(r[8] * 100) / 100, Math.round(r[9] * 100) / 100, r[10]]));
+    const ss = SpreadsheetApp.openById(BWR.SHEET_ID), sh = bwrEnsureSheet_(ss, BWR.SHEETS.items, BWR_ITEM_COLS);
+    sh.getRange(1, 1, 1, BWR_ITEM_COLS.length).setValues([BWR_ITEM_COLS]);
+    if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, BWR_ITEM_COLS.length).clearContent();
+    sh.getRange(2, 1, out.length, 7).setNumberFormat('@');
+    sh.getRange(2, 1, out.length, BWR_ITEM_COLS.length).setValues(out);
+    n = out.length;
+    if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'bwrSyncItems')) {
+      ScriptApp.newTrigger('bwrSyncItems').timeBased().everyDays(1).atHour(2).inTimezone(BWR.TZ).create();
+    }
+    msg = 'Item sales: ' + seen.lines + ' lines read, ' + seen.sold + ' sold, saved as ' + n + ' rows | API calls ' + api.calls;
+    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    Logger.log(msg);
+  } catch (e) {
+    ok = false;
+    msg = String(e && e.message || e);
+    throw e;
+  } finally {
+    bwrLog_('bwrSyncItems', ok, msg, api ? api.calls : 0, n, (Date.now() - started) / 1000);
+    lock.releaseLock();
+  }
+}
+
+/** Calls fn(rows) for each page of a report, so a large report never sits in memory whole. */
+function bwrEachReportPage_(api, propName, fn) {
+  const base = PropertiesService.getScriptProperties().getProperty(propName);
+  if (!base) throw new Error('No URL for report ' + propName + ': set a Script Property named ' + propName + ' to the report URL.');
+  const size = BWR_R.PAGE_SIZE;
+  for (let page = 0; page < 60; page++) {
+    const url = base + (base.indexOf('?') < 0 ? '?' : '&') + 'PageIndex=' + page + '&PageSize=' + size;
+    const rows = bwrReportRows_(bwrReportFetch_(api, url));
+    fn(rows);
+    if (rows.length !== size) return;
+  }
+  throw new Error(propName + ' was still returning full pages after 60 pages; nothing was saved.');
+}
+
+/**
+ * What kind of line: an appliance (gas, wood, electric, bbq: these are "units"), accessories (accessories, venting,
+ * parts), services (install, extras, gas line, delivery and other uncategorised lines), discount, or '' (notes).
+ */
+function bwrItemGroup_(cat, name) {
+  const c = String(cat || '').trim(), n = String(name || '');
+  if (/^promo$/i.test(c) || (!c && /discount|promo/i.test(n))) return 'discount';
+  if (/^Hearth - Gas/i.test(c)) return 'gas';
+  if (/^Hearth - Wood/i.test(c)) return 'wood';
+  if (/^Hearth - Electric/i.test(c)) return 'electric';
+  if (/^BBQ - (Natural Gas|Propane|Charcoal|Pellet|Wood|Other)/i.test(c)) return 'bbq';
+  if (/^(Hearth|BBQ) - /i.test(c)) return 'accessories';
+  if (!c && /^note item/i.test(n)) return '';
+  return 'services';
+}
+
+/** Adds one report line to agg (sold orders only). Returns true when the line counted. */
+function bwrItemAggAdd_(agg, row) {
+  const F = BWR_R.ITEM, idx = bwrRIndex_(row), text = f => bwrRText_(bwrRGet_(idx, F[f]));
+  if (!/approved|in\s*progress|completed/i.test(text('Status'))) return false;
+  const day = bwrDay_(text('Approved')) || bwrDay_(text('OrderDate'));
+  let name = text('ItemName');
+  const cat = text('Category'), group = bwrItemGroup_(cat, name);
+  if (!day || !group) return false;
+  const q = bwrRMoney_(bwrRGet_(idx, F.Qty)), price = bwrRMoney_(bwrRGet_(idx, F.Price)), cost = bwrRMoney_(bwrRGet_(idx, F.Cost));
+  const item = text('ItemNumber') || name.slice(0, 40);
+  name = name.replace(/â€[\u0080-\u00ff\ufffd]?/g, '"').replace(/\ufffd/g, '');
+  const k = [day, text('Type'), text('Rep'), cat, item].join('|');
+  const a = agg[k] || (agg[k] = [day, text('Type'), text('Rep'), group, cat, item, name.slice(0, 90), 0, 0, 0, 0]);
+  a[7] += q; a[8] += q * price; a[9] += q * cost; a[10]++;
+  return true;
+}
+
+/** BWR_ITEM_SALES as [{Day, SOType, Rep, Group, Category, ItemNumber, ItemName, Qty, Revenue, Cost, Lines}]. */
+function bwrReadItems_(ss) {
+  const sh = ss.getSheetByName(BWR.SHEETS.items);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, BWR_ITEM_COLS.length).getValues().map(r => ({
+    Day: bwrIsDate_(r[0]) ? bwrDay_(r[0]) : String(r[0]).slice(0, 10), SOType: String(r[1]), Rep: String(r[2]), Group: String(r[3]),
+    Category: String(r[4]), ItemNumber: String(r[5]), ItemName: String(r[6]), Qty: Number(r[7]) || 0, Revenue: Number(r[8]) || 0,
+    Cost: Number(r[9]) || 0, Lines: Number(r[10]) || 0 }));
+}
+
+/**
+ * Units sold for one view (company, showrooms, a store): appliances counted in units, everything in dollars before tax.
+ * months: this month to date and the 12 before, each with the same days a year earlier: units per appliance group,
+ * appliance sales, cost and average price / cost per unit, and the gross margin of all lines (after discounts).
+ * ytd / lyYtd: this year so far against the same days last year, split into volume and price for appliances.
+ * cats: every appliance category, ytd against last year. top: the items sold most this year.
+ */
+function bwrUnits_(items, ctx) {
+  if (!items || !items.length) return null;
+  const from = items.reduce((m, t) => t.Day < m ? t.Day : m, items[0].Day);
+  const UNIT = { gas: 1, wood: 1, electric: 1, bbq: 1 };
+  const sum = (r, list) => {
+    const o = { units: 0, uRev: 0, uCost: 0, rev: 0, cost: 0, g: { gas: 0, wood: 0, electric: 0, bbq: 0 }, acc: 0, accCost: 0, svc: 0, disc: 0 };
+    (list || items).forEach(t => {
+      if (t.Day < r.from || t.Day > r.to) return;
+      o.rev += t.Revenue; o.cost += t.Cost;
+      if (UNIT[t.Group]) { o.units += t.Qty; o.uRev += t.Revenue; o.uCost += t.Cost; o.g[t.Group] += t.Qty; }
+      else if (t.Group === 'accessories') { o.acc += t.Revenue; o.accCost += t.Cost; } else if (t.Group === 'discount') o.disc += t.Revenue; else o.svc += t.Revenue;
+    });
+    return o;
+  };
+  const fmt = o => o && { units: Math.round(o.units), g: Object.keys(o.g).reduce((x, k) => { x[k] = Math.round(o.g[k]); return x; }, {}),
+    asp: o.units ? Math.round(o.uRev / o.units) : null, ucost: o.units ? Math.round(o.uCost / o.units) : null,
+    uRev: Math.round(o.uRev), rev: Math.round(o.rev), cost: Math.round(o.cost),
+    // Product margin: appliances and accessories, after discounts. Install and labour lines carry no cost in Striven,
+    // so a margin over all lines would rise whenever more labour is sold.
+    gm: o.uRev + o.acc + o.disc > 0 ? Math.round(1000 * (o.uRev + o.acc + o.disc - o.uCost - o.accCost) / (o.uRev + o.acc + o.disc)) / 10 : null,
+    ugm: o.uRev > 0 ? Math.round(1000 * (o.uRev - o.uCost) / o.uRev) / 10 : null, acc: Math.round(o.acc), svc: Math.round(o.svc), disc: Math.round(o.disc) };
+  const covers = r => r.from >= from;
+  const months = ctx.months.map(mo => {
+    const lyFrom = bwrAddMonths_(mo.from, -12), lyEnd = bwrAddDays_(bwrAddMonths_(lyFrom, 1), -1);
+    const ly = { from: lyFrom, to: mo.partial ? bwrAddMonths_(mo.to, -12) : lyEnd };
+    return { cur: covers(mo) ? fmt(sum(mo)) : null, ly: covers(ly) ? fmt(sum(ly)) : null };
+  });
+  const lastDay = ctx.months[ctx.months.length - 1].to, y0 = lastDay.slice(0, 4) + '-01-01';
+  const ytdR = { from: y0, to: lastDay }, lyR = { from: bwrAddMonths_(y0, -12), to: bwrAddMonths_(lastDay, -12) };
+  const ytd = fmt(sum(ytdR)), lyYtd = covers(lyR) ? fmt(sum(lyR)) : null;
+  // Appliance sales change = more or fewer units (at last year's average price) + price and mix (this year's units)
+  let split = null;
+  if (lyYtd && lyYtd.units && ytd.units) {
+    split = { volume: Math.round((ytd.units - lyYtd.units) * lyYtd.asp), price: Math.round((ytd.asp - lyYtd.asp) * ytd.units) };
+  }
+  const by = (r, key) => {
+    const m = {};
+    items.forEach(t => {
+      if (t.Day < r.from || t.Day > r.to || !UNIT[t.Group]) return;
+      const k = key(t), x = m[k] || (m[k] = { q: 0, rev: 0, cost: 0, name: t.ItemName, cat: t.Category, group: t.Group });
+      x.q += t.Qty; x.rev += t.Revenue; x.cost += t.Cost;
+    });
+    return m;
+  };
+  const cNow = by(ytdR, t => t.Category), cLy = lyYtd ? by(lyR, t => t.Category) : {};
+  const cats = Object.keys(Object.assign({}, cNow, cLy)).map(k => {
+    const a = cNow[k] || { q: 0, rev: 0, cost: 0 }, b = cLy[k] || { q: 0, rev: 0, cost: 0 }, g = (cNow[k] || cLy[k]).group;
+    return { name: k, group: g, units: Math.round(a.q), lyUnits: lyYtd ? Math.round(b.q) : null, asp: a.q ? Math.round(a.rev / a.q) : null,
+      lyAsp: b.q ? Math.round(b.rev / b.q) : null, ucost: a.q ? Math.round(a.cost / a.q) : null, lyUcost: b.q ? Math.round(b.cost / b.q) : null,
+      gm: a.rev > 0 ? Math.round(1000 * (a.rev - a.cost) / a.rev) / 10 : null, lyGm: b.rev > 0 ? Math.round(1000 * (b.rev - b.cost) / b.rev) / 10 : null };
+  }).filter(c => c.units || c.lyUnits).sort((x, y) => y.units - x.units);
+  const iNow = by(ytdR, t => t.ItemNumber), iLy = lyYtd ? by(lyR, t => t.ItemNumber) : {};
+  const top = Object.keys(iNow).map(k => ({ item: k, name: iNow[k].name, cat: iNow[k].cat, units: Math.round(iNow[k].q),
+    lyUnits: lyYtd ? Math.round((iLy[k] || { q: 0 }).q) : null, asp: iNow[k].q ? Math.round(iNow[k].rev / iNow[k].q) : null,
+    gm: iNow[k].rev > 0 ? Math.round(1000 * (iNow[k].rev - iNow[k].cost) / iNow[k].rev) / 10 : null }))
+    .filter(x => x.units > 0).sort((a, b) => b.units - a.units || b.asp - a.asp).slice(0, 25);
+  const lyOf = r => ({ from: bwrAddDays_(r.from, -364), to: bwrAddDays_(r.to, -364) });
+  return { from: from, year: y0.slice(0, 4), months: months, ytd: ytd, lyYtd: lyYtd, split: split, cats: cats, top: top,
+    cur: fmt(sum(ctx.cur)), prev: fmt(sum(ctx.prev)), ly: covers(lyOf(ctx.cur)) ? fmt(sum(lyOf(ctx.cur))) : null };
 }
 
 /**
@@ -2481,7 +2681,9 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .olist { margin-top: 18px; }
   .olist h3 { font-size: 15px; margin: 0 0 8px; }
 
-  #collect-more .qtiles { margin-top: 14px; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
+  #collect-more .qtiles, #units-more .qtiles { margin-top: 14px; } #units-more details.dt { margin-top: 12px; }
+  #units-more td .sub { font-size: 11.5px; color: var(--ink-3); }
+  #units-more td.inm { max-width: 46ch; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
   /* customers quoted and their options */
   .qtiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
   .qt { background: #fff; border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -2558,6 +2760,9 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     table.cards td.c { grid-column: 1; grid-row: 1; } table.cards td.r { grid-column: 2; grid-row: 1; text-align: right; }
     table.cards td.why { grid-column: 1; grid-row: 2; color: var(--ink-2); font-size: 13px; } table.cards td.days { grid-column: 2; grid-row: 2; text-align: right; font-size: 13px; }
     table.qm td + td { padding-left: 0; }
+    #units-more td.inm { max-width: 48vw; } #units-more td.inm .sub { display: none; }
+    #units-more .nm2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    #units-more td.r, #units-more th.r { padding-left: 8px; }
     .figs, .figs.n4 { grid-template-columns: repeat(2, 1fr); }
     .fig:nth-child(3n) { border-right: 1px solid var(--iron-line); margin-right: 22px; }
     .fig:nth-child(2n) { border-right: 0; margin-right: 0; }
@@ -2701,6 +2906,13 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <p class="say" id="quotes-say"></p>
       <details class="hw"><summary>How this is worked out</summary><p class="how">Jobs first quoted these two weeks. A customer’s quotes written within 14 days of each other are options for one job, and a revised quote the customer later Approved counts with the job it replaced. Options written after the two weeks still count with their job. Customers = different customers with a new job quoted these two weeks; one customer can have more than one job.</p></details></div>
     <div class="plot" id="quotes"></div>
+  </section>
+  <section class="sec" id="s-units">
+    <div class="rail"><h2>Units sold</h2>
+      <p class="say" id="units-say"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="units-how"></p></details>
+      <div class="key" id="units-key"></div></div>
+    <div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div><div class="plot tc" id="units"></div><div id="units-more"></div></div>
   </section>
   <section class="sec" id="s-types">
     <div class="rail"><h2>Sales orders created, by SO Type</h2>
@@ -2909,7 +3121,7 @@ var SNAP = __SNAPSHOT_JSON__;
     if (d && d.classList && d.classList.contains('dt')) { DT[d.getAttribute('data-k')] = d.open; saveDT(); syncDtAll(); }
   }, true);
   var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks';
-  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); collections(trendModel); } });
+  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); collections(trendModel); units(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
     var raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))), r = raw / mag;
@@ -3453,6 +3665,106 @@ var SNAP = __SNAPSHOT_JSON__;
     colMode = b.getAttribute('data-m'); collections(trendModel);
   });
 
+  // ---- Units sold: appliances in units, so growth is not just prices going up
+  var UG = [['gas', 'Gas fireplaces, inserts & stoves', '#C4693E'], ['electric', 'Electric', '#5F86AA'], ['wood', 'Wood', '#7A5230'], ['bbq', 'BBQs & outdoor', '#2E3E47']];
+  var unitMode = 'units';
+  function dol(v) { return v == null ? '–' : (v < 0 ? '−$' : '$') + num(Math.abs(v)); }
+  function chgP(a, b) { if (a == null || !b) return '–'; return pctTxt(a, b); }
+  function units(m) {
+    var U = m.units, sec = $('s-units');
+    if (!U) { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    var Y = U.ytd, L = U.lyYtd, M = SNAP.months, last = U.months[U.months.length - 1], mo = M[M.length - 1];
+    var say = U.year + ' so far: ' + num(Y.units) + ' units' + (L ? ', against ' + num(L.units) + ' for the same days last year (' + chgP(Y.units, L.units) + ')' : '') + '. ';
+    if (L && U.split) {
+      var d = Y.uRev - L.uRev;
+      say += 'Appliance sales ' + (d >= 0 ? 'rose ' : 'fell ') + chgP(Y.uRev, L.uRev).replace(/^[+−]/, '') + ' (' + (d >= 0 ? '+' : '−') + usd(Math.abs(d)) + '): ' +
+        (U.split.volume >= 0 ? '+' : '−') + usd(Math.abs(U.split.volume)) + ' from ' + (U.split.volume >= 0 ? 'more' : 'fewer') + ' units and ' +
+        (U.split.price >= 0 ? '+' : '−') + usd(Math.abs(U.split.price)) + ' from price and mix. ';
+      say += 'Average price per unit ' + dol(Y.asp) + ' (' + chgP(Y.asp, L.asp) + '), cost per unit ' + dol(Y.ucost) + ' (' + chgP(Y.ucost, L.ucost) + '). ';
+      if (Y.gm != null && L.gm != null) say += 'Product margin ' + Y.gm.toFixed(1) + '%, against ' + L.gm.toFixed(1) + '%.';
+    }
+    $('units-say').textContent = say;
+    $('units-how').textContent = 'From Striven’s sales order lines report (copied to the Hub tab BWR_ITEM_SALES each night), for sales orders that are Approved, In Progress or Completed, dated by Approved On. ' +
+      'Units = gas, wood and electric fireplaces, inserts and stoves, and BBQs (outdoor fire pits, patio tables and BBQ cabinets are in their categories). Accessories, venting, parts, install, delivery and discounts count in dollars only. ' +
+      'Prices are before tax and before order discounts. Product margin = (appliance and accessory sales − discounts − their cost) ÷ (those sales − discounts); install and labour lines are left out because Striven records no cost for them. Price and mix = the change in average price per unit, which includes selling more expensive models. ' +
+      'Stores go by the Sales Rep’s store. Service Work Orders and online orders are not in this report. Data from ' + esc(U.from) + '.';
+    var MODES = [['units', 'Units'], ['asp', 'Price per unit'], ['gm', 'Product margin']];
+    $('units-mode').innerHTML = MODES.map(function (x) { return '<button data-m="' + x[0] + '" aria-pressed="' + (unitMode === x[0]) + '">' + x[1] + '</button>'; }).join('');
+    var used = UG.filter(function (g) { return U.months.some(function (x) { return x.cur && x.cur.g[g[0]]; }); });
+    $('units-key').innerHTML = (unitMode === 'units' ? used.map(function (g) { return '<span><i style="background:' + g[2] + '"></i>' + g[1] + '</span>'; }).join('')
+      : unitMode === 'asp' ? '<span><i style="background:var(--steel)"></i>Average price per unit</span><span><i style="background:#C9D3D2"></i>Average cost per unit</span>'
+      : '<span><i style="background:var(--steel)"></i>Product margin, after discounts</span>') + '<span><i class="tick" style="background:var(--brass)"></i>Same month last year</span>';
+
+    var box = $('units'), W = Math.max(300, Math.min(1700, box.clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560;
+    var val = function (x) { return !x ? null : unitMode === 'units' ? x.units : unitMode === 'asp' ? x.asp : x.gm; };
+    var fv = function (v) { return v == null ? '–' : unitMode === 'units' ? num(v) : unitMode === 'asp' ? (narrow ? usd(v) : dol(v)) : v.toFixed(1) + '%'; };
+    var vals = U.months.map(function (x) { return val(x.cur); }), lyv = U.months.map(function (x) { return val(x.ly); });
+    var n = vals.length, Lx = n - 1, H = narrow ? 230 : 270, ml = 8, mr = 8, mt = 26, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
+    var top = Math.max.apply(null, vals.concat(lyv).filter(function (x) { return x != null; }).concat([1])) * 1.14;
+    var slot = pw / n, bw = Math.min(56, slot * .62), X = function (i) { return ml + slot * (i + .5); }, Yp = function (v) { return mt + ph - ph * Math.max(0, v) / top; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Units sold, month by month">';
+    out += '<line x1="' + ml + '" x2="' + (ml + pw) + '" y1="' + Yp(0) + '" y2="' + Yp(0) + '" stroke="#C2CBCA"/>';
+    U.months.forEach(function (x, i) {
+      var c = x.cur, v = vals[i], lastC = i === Lx;
+      if (v != null) {
+        if (unitMode === 'units') {
+          var base = 0;
+          used.forEach(function (g) {
+            var q = c.g[g[0]] || 0; if (q <= 0) return;
+            out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Yp(base + q) + '" width="' + bw + '" height="' + Math.max(1, Yp(base) - Yp(base + q)) + '" fill="' + g[2] + '"' + (lastC ? '' : ' opacity=".78"') + '/>';
+            base += q;
+          });
+        } else {
+          out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Yp(v) + '" width="' + bw + '" height="' + Math.max(1.5, Yp(0) - Yp(v)) + '" rx="3" fill="' + (lastC ? 'var(--bar)' : 'var(--steel)') + '"/>';
+          if (unitMode === 'asp' && c.ucost) out += '<rect x="' + (X(i) - bw / 2 + bw * .18) + '" y="' + Yp(c.ucost) + '" width="' + bw * .64 + '" height="' + Math.max(1, Yp(0) - Yp(c.ucost)) + '" fill="#C9D3D2" opacity=".9"/>';
+        }
+        var ty = Math.min(Yp(v), lyv[i] != null ? Yp(lyv[i]) : Infinity) - 6;
+        if (lastC || !narrow || (Lx - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + ty + '" text-anchor="middle" font-size="' + (lastC ? 13 : narrow ? 10 : 11) + '" font-weight="' + (lastC ? 680 : 560) + '" fill="var(--ink' + (lastC ? '' : '-2') + ')">' + fv(v) + '</text>';
+      }
+      if (lyv[i] != null) out += '<line x1="' + (X(i) - bw / 2 - 3) + '" x2="' + (X(i) + bw / 2 + 3) + '" y1="' + Yp(lyv[i]) + '" y2="' + Yp(lyv[i]) + '" stroke="var(--brass)" stroke-width="2.5"/>';
+      if (!narrow || (Lx - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 18) + '" text-anchor="middle" font-size="11.5" fill="' + (lastC ? 'var(--ink)' : 'var(--ink-3)') + '"' + (lastC ? ' font-weight="650"' : '') + '>' + esc(M[i].short) + '</text>';
+      var tip = M[i].label + ': ' + fv(v) + (lyv[i] != null ? ', last year ' + fv(lyv[i]) + (unitMode === 'gm' ? '' : ' (' + chgP(v, lyv[i]) + ')') : '');
+      if (c && unitMode === 'units') tip += ' — ' + used.map(function (g) { return g[1] + ' ' + num(c.g[g[0]] || 0); }).join(', ');
+      if (c && unitMode === 'asp') tip += '; cost per unit ' + dol(c.ucost);
+      out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' + esc(tip) + '"/>';
+    });
+    if (mo.partial) out += '<text x="' + (ml + pw) + '" y="' + (H - 3) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + esc(mo.short) + ' is to date; its tick is the same days last year</text>';
+    box.innerHTML = out + '</svg>';
+
+    var tile = function (l, a, b, f, note) {
+      var dd = b == null || a == null ? null : a - b;
+      return '<div class="qt"><span class="l">' + l + '</span><b>' + f(a) + '</b>' + (dd == null ? '' : '<span class="c ' + (dd > 0 ? 'up' : dd < 0 ? 'down' : '') + '">' + arrow(dd) +
+        (f === pctF ? Math.abs(dd).toFixed(1) + ' pts' : chgP(a, b).replace(/^[+−]/, '')) + '</span><span class="w">last year ' + f(b) + '</span>') + (note ? '<span class="w">' + note + '</span>' : '') + '</div>';
+    };
+    var pctF = function (v) { return v == null ? '–' : v.toFixed(1) + '%'; }, numF = function (v) { return v == null ? '–' : num(v); }, usdF = dol;
+    var tiles = '<div class="qtiles">' + tile('Units, ' + esc(U.year) + ' so far', Y.units, L && L.units, numF) + tile('Average price per unit', Y.asp, L && L.asp, usdF) +
+      tile('Average cost per unit', Y.ucost, L && L.ucost, usdF) + tile('Product margin', Y.gm, L && L.gm, pctF) + '</div>';
+    var catT = '<div class="tw mtable"><table><thead><tr><th>Category</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Cost per unit</th><th class="r hide-s">Last year</th><th class="r">Margin</th><th class="r hide-s">Last year</th></tr></thead><tbody>' +
+      U.cats.map(function (c) {
+        return '<tr><td>' + esc(c.name) + '</td><td class="r">' + num(c.units) + '</td><td class="r">' + numF(c.lyUnits) + '</td><td class="r">' + chgP(c.units, c.lyUnits) + '</td><td class="r">' + usdF(c.asp) +
+          '</td><td class="r hide-s">' + usdF(c.lyAsp) + '</td><td class="r hide-s">' + usdF(c.ucost) + '</td><td class="r hide-s">' + usdF(c.lyUcost) + '</td><td class="r">' + pctF(c.gm) + '</td><td class="r hide-s">' + pctF(c.lyGm) + '</td></tr>';
+      }).join('') + '</tbody></table></div><p class="sub">' + esc(U.year) + ' so far against the same days last year. Margin here is before order discounts.</p>';
+    var topT = '<div class="tw mtable"><table><thead><tr><th>Item</th><th class="hide-s">Category</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Price per unit</th><th class="r hide-s">Margin</th></tr></thead><tbody>' +
+      U.top.map(function (t) {
+        return '<tr><td class="inm" title="' + esc(t.name) + '"><span class="nm2">' + esc(t.name) + '</span><span class="sub"> ' + esc(t.item) + '</span></td><td class="hide-s">' + esc(t.cat) + '</td><td class="r">' + num(t.units) + '</td><td class="r">' + numF(t.lyUnits) +
+          '</td><td class="r">' + usdF(t.asp) + '</td><td class="r hide-s">' + pctF(t.gm) + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
+      U.months.slice().reverse().map(function (x, k) {
+        var i = U.months.length - 1 - k, c = x.cur, l = x.ly;
+        return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? num(c.units) : '–') + '</td><td class="r">' + (l ? num(l.units) : '–') + '</td><td class="r">' + (c && l ? chgP(c.units, l.units) : '–') +
+          '</td><td class="r hide-s">' + (c ? usdF(c.asp) : '–') + '</td><td class="r hide-s">' + (l ? usdF(l.asp) : '–') + '</td><td class="r">' + (c ? pctF(c.gm) : '–') + '</td><td class="r hide-s">' + (l ? pctF(l.gm) : '–') +
+          '</td><td class="r hide-s">' + (c ? usd(-c.disc) : '–') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+    $('units-more').innerHTML = tiles + fold('units-cats', 'By category, this year against last year', catT) + fold('units-top', 'Top 25 items this year', topT) + fold('units-months', 'Month by month, with last year', moT);
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('#units-mode button');
+    if (!b) return;
+    unitMode = b.getAttribute('data-m'); units(trendModel);
+  });
+
   // ---- Customers quoted and their options
   var OPT_C = ['#B9C3C2', '#CDA453', '#A97E28', '#6E4F12'], OPT_L = ['1 option', '2 options', '3 options', '4 or more'];
   var QM_ST = { approved: 'Approved', open: 'Still open', closed: 'Closed' };
@@ -3722,7 +4034,7 @@ var SNAP = __SNAPSHOT_JSON__;
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
-    figures(m); trend(m); quoteMix(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    figures(m); trend(m); quoteMix(m); units(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
     buildJump();
   }
   var sel = $('view');
@@ -3771,7 +4083,7 @@ var SNAP = __SNAPSHOT_JSON__;
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
 
   // ---- Jump to a section; the one on screen is marked
-  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
+  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-units': 'Units', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
     's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
   function buildJump() {
     $('vp-name').textContent = sel.value;
