@@ -138,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.6 · 2026-12-15';
+const BWR_VERSION = '10.7 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1401,6 +1401,7 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
       lyLabel: m.ly ? bwrRangeText_(m.ly) : '' })),
     ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND, collections: s.collections || null, items: bwrUsedItems_(s),
     links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
+    newest: bwrNewestOrder_(inputs.orders),
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
   // every character takes 3 bytes).
@@ -1412,6 +1413,13 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
     cache.put(K + 'N', String(n), BWR.SNAPSHOT.cacheSecs);
   } catch (e) { Logger.log('Snapshot not cached (' + e + '); the page will build it on each visit.'); }
   return snap;
+}
+
+/** The newest day any order in the Hub was created or approved: a warning on the page when the Hub has fallen behind. */
+function bwrNewestOrder_(orders) {
+  let d = '';
+  (orders || []).forEach(o => { [o.DateCreated, o.ApprovedDate].forEach(x => { x = String(x || '').slice(0, 10); if (x > d) d = x; }); });
+  return d;
 }
 
 /** The page's link: Script Property BWR_SNAPSHOT_URL, else this project's web app link, else ''. */
@@ -1658,13 +1666,20 @@ function bwrWriteTable_(ss, name, cols, map) {
   const rows = Object.keys(map).map(k => cols.map(c => (map[k][c] === undefined || map[k][c] === null) ? '' : map[k][c]));
   if (sh.getMaxColumns() < cols.length) sh.insertColumnsAfter(sh.getMaxColumns(), cols.length - sh.getMaxColumns());
   sh.getRange(1, 1, 1, cols.length).setValues([cols]);
-  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).clearContent();
-  if (rows.length) {
-    const rng = sh.getRange(2, 1, rows.length, cols.length);
+  // The new rows go over the old ones first, in chunks, and only then is any surplus at the bottom cleared. The old way
+  // (clear the tab, then write) left a half-empty tab when a run was stopped mid-write by the 6-minute limit.
+  const before = sh.getLastRow();
+  if (sh.getMaxRows() < rows.length + 1) sh.insertRowsAfter(sh.getMaxRows(), rows.length + 1 - sh.getMaxRows());
+  for (let i = 0; i < rows.length; i += BWR_WRITE_CHUNK) {
+    const part = rows.slice(i, i + BWR_WRITE_CHUNK);
+    const rng = sh.getRange(2 + i, 1, part.length, cols.length);
     rng.setNumberFormat('@'); // keep dates as plain yyyy-MM-dd text, ids as text
-    rng.setValues(rows);
+    rng.setValues(part);
+    SpreadsheetApp.flush();
   }
+  if (before > rows.length + 1) sh.getRange(rows.length + 2, 1, before - rows.length - 1, cols.length).clearContent();
 }
+const BWR_WRITE_CHUNK = 4000;
 
 /** Appends one row to the Hub's API_USAGE_LOG, in the columns the Hub's other jobs use. */
 function bwrLog_(caller, ok, msg, calls, rows, secs) {
@@ -1726,6 +1741,8 @@ const BWR_R = {
   },
   PAGE_SIZE: 5000,
   MAX_PAGES: 20,
+  READ_BUDGET_MS: 210 * 1000,  // stop reading reports after 3½ minutes (Apps Script stops every run at 6)
+  SAVE_BY_MS: 240 * 1000,      // do not start writing the Hub after 4 minutes: a write cut off half-way loses data
   WINDOW_DAYS: 365,            // both reports keep records modified in the last 12 months
   INSTALL_DONE_DATE: 'START',  // 'START' = Start Date of the Done task; 'COMPLETED' = its Completion Date
   GO_BACK_TYPE: /return\s*trip/i,
@@ -1809,7 +1826,9 @@ function bwrSyncFromReports() {
   if (!lock.tryLock(20000)) return;
   let api = null, ok = true, msg = '', rowsOut = 0;
   try {
-    api = new BwrApi_(started + 25 * 60 * 1000);
+    // Apps Script stops any run at 6 minutes. Reading stops at 3½ (nothing saved); the slow extras (all-tasks report,
+    // transactions) then run in a follow-up run a minute later, so a full-history report always fits.
+    api = new BwrApi_(started + BWR_R.READ_BUDGET_MS);
     const orderRows = bwrReadReport_(api, BWR_R.PROPS.orders);
     const taskRows = bwrReadReport_(api, BWR_R.PROPS.tasks);
     // An empty report almost always means a broken URL or filter, not "no business": keep the existing data.
@@ -1837,16 +1856,8 @@ function bwrSyncFromReports() {
       const kind = bwrApplyTaskRow_(store, job, r, stamp, unmapped);
       if (kind) kinds[kind] = (kinds[kind] || 0) + 1; else taskSkipped++;
     });
-    // Every task back to 2023, with the day each was created (booked). Optional: a failure here never stops the sync.
+    // Every task back to 2023 (all-tasks report) and the transactions are read by bwrSyncExtras, a minute later.
     let allTaskMsg = '';
-    if (PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.tasksAll)) {
-      try {
-        const all = bwrReadReport_(api, BWR_R.PROPS.tasksAll);
-        let n = 0;
-        all.forEach(r => { if (bwrApplyTaskRow_(store, job, r, stamp, unmapped, true)) n++; });
-        allTaskMsg = '; all-tasks report ' + n + ' rows';
-      } catch (e) { allTaskMsg = '; all-tasks report FAILED: ' + String(e && e.message || e).slice(0, 150); }
-    }
 
     // Orders modified inside the window that are no longer in the report were declined, lost, cancelled or deleted:
     // closed here so they stop showing as open quotes or approved jobs. If one comes back, the next sync restores it.
@@ -1875,15 +1886,18 @@ function bwrSyncFromReports() {
       const before = store.state('historyFrom');
       if (!before || earliestLm < before) { store.setState('historyFrom', earliestLm); historyMsg = '; the report reaches back to ' + earliestLm + ' (history from then)'; }
     }
+    if (Date.now() - started > BWR_R.SAVE_BY_MS) {
+      throw new Error('BWR_TIMEUP: reading the reports took ' + Math.round((Date.now() - started) / 1000) +
+        's, too close to the 6-minute limit to save safely. Nothing was saved; run bwrSyncFromReports() again.');
+    }
     store.setState('lastReportSync', bwrNowStamp_());
     store.save();
     bwrWriteTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, job);
 
     rowsOut = orderRows.length + taskRows.length;
-    // Payments, sales receipts and refunds, for the collections trend. Optional: a failure here never stops the sync.
     let txMsg = '';
-    try { const n = bwrSyncTransactions_(api, store.ss); txMsg = n === null ? '' : '; ' + n + ' transactions'; }
-    catch (e) { txMsg = '; transactions FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    try { bwrScheduleExtras_(); txMsg = '; all-tasks report and transactions follow in a minute (bwrSyncExtras)'; }
+    catch (e) { txMsg = '; could not schedule bwrSyncExtras (' + String(e && e.message || e).slice(0, 100) + '): run it by hand'; }
     msg = 'Report sync: ' + orderRows.length + ' order rows' + (orderSkipped ? ' (' + orderSkipped + ' without an ID skipped)' : '') +
       ', ' + taskRows.length + ' task rows (' + Object.keys(kinds).map(k => k + ' ' + kinds[k]).join(', ') + ')' +
       (taskSkipped ? ', ' + taskSkipped + ' without a task number skipped' : '') +
@@ -1893,8 +1907,10 @@ function bwrSyncFromReports() {
       (Object.keys(unmapped.task).length ? '; UNMAPPED task statuses: ' + JSON.stringify(unmapped.task) : '') +
       allTaskMsg + txMsg + historyMsg + ' | API calls ' + api.calls;
 
-    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
-    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    if (Date.now() - started < BWR_R.SAVE_BY_MS + 30000) {
+      try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+      catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    } else msg += '; snapshot is refreshed by bwrSyncExtras';
     Logger.log(msg);
   } catch (e) {
     ok = false;
@@ -1912,13 +1928,71 @@ function bwrSyncFromReports() {
  * (never in this file: the URL holds the report's access key). The nightly bwrSyncFromReports() then keeps it current;
  * run this once to fill it now.
  */
+/**
+ * The second half of the daily sync, run a minute after bwrSyncFromReports (or by hand): the all-tasks report (every
+ * task back to 2023, with the day each was booked), the transactions report, then the snapshot. Each part is optional.
+ */
+function bwrSyncExtras() {
+  bwrClearExtrasTriggers_();
+  const started = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) { bwrScheduleExtras_(); return; } // something else is running: try again in a minute
+  let api = null, ok = true, msg = '', rows = 0;
+  try {
+    api = new BwrApi_(started + BWR_R.READ_BUDGET_MS);
+    const parts = [];
+    if (PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.tasksAll)) {
+      try {
+        const all = bwrReadReport_(api, BWR_R.PROPS.tasksAll);
+        const store = new BwrStore_();
+        const job = bwrReadTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, 'TaskId');
+        const stamp = bwrNowStamp_(), unmapped = { so: {}, task: {} };
+        let n = 0;
+        all.forEach(r => { if (bwrApplyTaskRow_(store, job, r, stamp, unmapped, true)) n++; });
+        if (Date.now() - started > BWR_R.SAVE_BY_MS) throw new Error('out of time before saving; nothing saved');
+        bwrWriteTable_(store.ss, BWR.SHEETS.tasks, BWR_TASK_COLS, store.tasks);
+        bwrWriteTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, job);
+        rows += n;
+        parts.push('all-tasks report ' + n + ' rows');
+      } catch (e) { parts.push('all-tasks report FAILED: ' + String(e && e.message || e).slice(0, 150)); }
+    }
+    try {
+      if (Date.now() - started > BWR_R.SAVE_BY_MS) throw new Error('out of time; run bwrSyncTransactions() by hand');
+      const n = bwrSyncTransactions_(api, SpreadsheetApp.openById(BWR.SHEET_ID));
+      if (n !== null) { rows += n; parts.push(n + ' transactions'); }
+    } catch (e) { parts.push('transactions FAILED: ' + String(e && e.message || e).slice(0, 150)); }
+    msg = 'Sync extras: ' + (parts.join('; ') || 'nothing to do') + ' | API calls ' + api.calls;
+    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    Logger.log(msg);
+  } catch (e) {
+    ok = false;
+    msg = String(e && e.message || e);
+    throw e;
+  } finally {
+    bwrLog_('bwrSyncExtras', ok, msg, api ? api.calls : 0, rows, (Date.now() - started) / 1000);
+    lock.releaseLock();
+  }
+}
+
+/** One-off trigger for bwrSyncExtras a minute from now (any earlier one is replaced). */
+function bwrScheduleExtras_() {
+  bwrClearExtrasTriggers_();
+  ScriptApp.newTrigger('bwrSyncExtras').timeBased().after(60 * 1000).create();
+}
+function bwrClearExtrasTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'bwrSyncExtras' && t.getEventType() === ScriptApp.EventType.CLOCK) ScriptApp.deleteTrigger(t);
+  });
+}
+
 function bwrSyncTransactions() {
   const started = Date.now();
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) { Logger.log('A sync is running. Try again in a few minutes.'); return; }
   let api = null, ok = true, msg = '', n = 0;
   try {
-    api = new BwrApi_(started + 25 * 60 * 1000);
+    api = new BwrApi_(started + BWR_R.READ_BUDGET_MS);
     n = bwrSyncTransactions_(api, SpreadsheetApp.openById(BWR.SHEET_ID));
     if (n === null) throw new Error('Set Script Property ' + BWR_R.PROPS.tx + ' to the API URL of the transactions report.');
     msg = 'Transactions: ' + n + ' rows saved to ' + BWR.SHEETS.tx + ' | API calls ' + api.calls;
@@ -1969,7 +2043,7 @@ function bwrSyncItems() {
   try {
     const props = PropertiesService.getScriptProperties();
     if (!props.getProperty(BWR_R.PROPS.items)) throw new Error('Set Script Property ' + BWR_R.PROPS.items + ' to the API URL of the sales order lines report.');
-    api = new BwrApi_(started + 25 * 60 * 1000);
+    api = new BwrApi_(started + 300 * 1000);
     const agg = {}, seen = { lines: 0, sold: 0 };
     const soLines = {};
     bwrEachReportPage_(api, BWR_R.PROPS.items, rows => rows.forEach(r => { seen.lines++; if (bwrItemAggAdd_(agg, r)) seen.sold++; bwrSoLineAdd_(soLines, r); }));
@@ -2483,7 +2557,7 @@ function bwrBackfillHistory() {
       bwrSyncFromReports();
       return;
     }
-    api = new BwrApi_(started + 25 * 60 * 1000);
+    api = new BwrApi_(started + BWR_R.READ_BUDGET_MS);
     const rows = bwrReadReport_(api, prop);
     if (!rows.length) throw new Error('The history report came back empty. Nothing was saved.');
     const store = new BwrStore_(), stamp = bwrNowStamp_(), unmapped = { so: {}, task: {} };
@@ -3243,6 +3317,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .picker, .chips, .more, .tabs, .seg { display: none; } .sec { break-inside: avoid; }
   }
+.datagap{background:#fdecea;border:1px solid #e0a39b;color:#7a1f14;border-radius:10px;padding:12px 16px;margin:12px 0;font-size:14px;line-height:1.45}.datagap code{background:#fff;padding:1px 5px;border-radius:4px}
 </style>
 </head>
 <body>
@@ -4676,6 +4751,18 @@ var SNAP = __SNAPSHOT_JSON__;
   });
   if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Tap a customer or SO number to open it in Striven.';
   $('stamp').textContent = 'Updated ' + SNAP.updated + '. Version ' + SNAP.version + '.';
+  // The Hub has fallen behind (a sync stopped half-way, a report filter changed): say so instead of showing $0.
+  (function () {
+    var asOf = new Date(SNAP.asOf), nw = SNAP.newest ? new Date(SNAP.newest + 'T12:00:00') : null;
+    if (isNaN(asOf) || (nw && (asOf - nw) / 864e5 < 10)) return;
+    var b = document.createElement('div');
+    b.className = 'datagap'; b.setAttribute('data-nosvc', '');
+    b.innerHTML = '<b>The numbers below are incomplete.</b> The newest sales order in the Hub is from ' +
+      esc(nw ? nw.toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric' }) : 'no date at all') +
+      ', but this report runs to ' + esc(SNAP.asOf) + '. Run <code>bwrSyncFromReports()</code> in the script editor, then reload.';
+    var first = document.querySelector('section');
+    if (first && first.parentNode) first.parentNode.insertBefore(b, first);
+  })();
 
   // ---- Store picker: grouped, each with its Approved SO Total and change, and a dot for a slow or busy two weeks
   var vpBtn = $('vp-btn'), vpPanel = $('vp-panel');
