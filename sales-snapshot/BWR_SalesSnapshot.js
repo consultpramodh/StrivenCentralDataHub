@@ -125,7 +125,8 @@
  * Version 10.3 — Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
  * against the same days last year, split into parts and accessories / labour and charges. Needs the SO Type "Service
  * Work Order" in the sales order lines report; until then the section says so. Service lines stay out of the showroom
- * units. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
+ * units. 10.3.1: on Service orders, a PROMO line sold at a price (Early Bird offer) counts as a service, and a line with
+ * no category that is not a visit, labour or a fee counts as a part. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
  *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
@@ -135,7 +136,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.3 · 2026-12-15';
+const BWR_VERSION = '10.3.1 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -208,6 +209,8 @@ const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'Custo
   'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError', 'Balance', 'PaidDate', 'PaidSource'];
 const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
 // Sold sales order lines added up per day, SO Type, Sales Rep and item (Approved On, else the order date)
+// Words that mark a Service line with no category as a visit, labour or a fee rather than a part
+const BWR_SVC_LABOUR_RE = /service|clean|labou?r|call|install|gas ?line|gas work|maint|visit|deposit|tax|package|assembl|deliver|promo|offer|discount|note|material|demo|shipping|handling|misc/i;
 const BWR_ITEM_COLS = ['Day', 'SOType', 'Rep', 'Group', 'Category', 'ItemNumber', 'ItemName', 'Qty', 'Revenue', 'Cost', 'Lines', 'InvDay'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
@@ -757,7 +760,14 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   const repStores = inputs.opts.repStores || {}, svcStores = BWR.SERVICE_STORES.map(x => String(x).toLowerCase());
   ctx.items = (inputs.items || []).map(t => {
     // Lines of Service Work Orders belong to Service (parts and accessories it sells), whoever wrote them
-    if (/service/i.test(String(t.SOType || ''))) return Object.assign({ Store: 'Service', Svc: true }, t);
+    if (/service/i.test(String(t.SOType || ''))) {
+      // On Service Work Orders a PROMO line sold at a price is a service package (Early Bird offer), not a discount;
+      // a line with no category that is not a visit, labour or a fee is a part (ignition module, thermocouple, glass)
+      let g = t.Group;
+      if (g === 'discount' && t.Revenue > 0) g = 'services';
+      else if (g === 'services' && !t.Category && !BWR_SVC_LABOUR_RE.test(t.ItemNumber + ' ' + t.ItemName)) g = 'accessories';
+      return Object.assign({ Store: 'Service', Svc: true }, t, { Group: g });
+    }
     let st = repStores[String(t.Rep || '').trim().toLowerCase()] || 'Unassigned';
     if (svcStores.indexOf(String(st).toLowerCase()) >= 0) st = BWR.SERVICE_TEAM_SALES;
     return Object.assign({ Store: st }, t);
@@ -3913,7 +3923,7 @@ var SNAP = __SNAPSHOT_JSON__;
       '<select id="svci-k">' + [['parts', 'Parts and accessories'], ['labour', 'Labour and charges'], ['all', 'Everything']].map(function (o) { return opt(o[0], o[1], svcState.kind); }).join('') + '</select>' +
       '<select id="svci-c">' + opt('', 'All categories', svcState.cat) + Object.keys(cats).sort().map(function (c) { return opt(c, c, svcState.cat); }).join('') + '</select>' +
       '<select id="svci-s">' + [['units', 'Most units'], ['sales', 'Most sales'], ['up', 'Biggest rise in units'], ['down', 'Biggest fall in units']].map(function (o) { return opt(o[0], o[1], svcState.sort); }).join('') + '</select></div>' +
-      '<p class="sub skut">' + (svcState.all || rows.length <= 25 ? 'All ' + num(rows.length) + ' items' : 'Top 25 of ' + num(rows.length) + ' items') + ', ' + esc(S.year) + ' so far against the same days last year</p>' +
+      '<p class="sub skut">' + (svcState.all || rows.length <= 25 ? 'All ' + num(rows.length) + ' items' : 'Top 25 of ' + num(rows.length) + ' items') + ' sold in ' + esc(S.year) + ' so far or on the same days last year</p>' +
       '<div class="tw mtable"><table><thead><tr><th class="r hide-s">#</th><th class="hide-s">Item number</th><th>Item</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th>' +
       '<th class="r">Sales</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Orders</th></tr></thead><tbody>' +
       shown.map(function (r, i) {
