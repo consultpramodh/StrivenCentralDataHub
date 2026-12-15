@@ -137,7 +137,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.4.1 · 2026-12-15';
+const BWR_VERSION = '10.5 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1855,6 +1855,18 @@ function bwrSyncFromReports() {
 
     const windowStart = bwrAddDays_(today, -BWR_R.WINDOW_DAYS);
     if (!store.state('scanStart') || store.state('scanStart') > windowStart) store.setState('scanStart', windowStart);
+    // When the report reaches further back than 12 months (its "Date Last Modified" filter set to "In the Past"), the
+    // Hub holds orders from the oldest modification it returns: every month of the trend then has its last year.
+    let earliestLm = '';
+    orderRows.forEach(r => {
+      const lm = bwrDay_(bwrRText_(bwrRGet_(bwrRIndex_(r), BWR_R.ORDER.LastModified)));
+      if (lm && (!earliestLm || lm < earliestLm)) earliestLm = lm;
+    });
+    let historyMsg = '';
+    if (earliestLm && earliestLm < bwrAddDays_(windowStart, -31)) {
+      const before = store.state('historyFrom');
+      if (!before || earliestLm < before) { store.setState('historyFrom', earliestLm); historyMsg = '; the report reaches back to ' + earliestLm + ' (history from then)'; }
+    }
     store.setState('lastReportSync', bwrNowStamp_());
     store.save();
     bwrWriteTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, job);
@@ -1871,7 +1883,7 @@ function bwrSyncFromReports() {
         missing.slice(0, 10).map(k => store.orders[k].Number || k).join(', ') : '') +
       (Object.keys(unmapped.so).length ? '; UNMAPPED SO statuses: ' + JSON.stringify(unmapped.so) : '') +
       (Object.keys(unmapped.task).length ? '; UNMAPPED task statuses: ' + JSON.stringify(unmapped.task) : '') +
-      allTaskMsg + txMsg + ' | API calls ' + api.calls;
+      allTaskMsg + txMsg + historyMsg + ' | API calls ' + api.calls;
 
     try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
     catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
@@ -2214,6 +2226,9 @@ function bwrCollections_(tx, all, ctx, repStores) {
 
 /**
  * One-time history pull, so every month in the 13-month trend has the same month last year.
+ * Simplest way (10.5): set the daily SO report's "Date Last Modified" filter to "In the Past"; the nightly sync then
+ * loads every order and the Hub's history starts at the oldest one. With no Striven_SOStatus_History_ReportAPI set,
+ * this function just runs that sync. The copy-of-the-report route below still works if you prefer it.
  * The daily report only keeps sales orders modified in the last 12 months. In Striven, save a copy of that report and set
  * its "Date Last Modified" filter to the last 25 months (or on or after the 1st of the month 25 months ago); put the
  * copy's API URL in Script Property Striven_SOStatus_History_ReportAPI, then run this once.
@@ -2229,7 +2244,13 @@ function bwrBackfillHistory() {
   try {
     const prop = BWR_R.PROPS.history;
     if (!PropertiesService.getScriptProperties().getProperty(prop)) {
-      throw new Error('Set Script Property ' + prop + ' to the API URL of a copy of the sales order report whose Date Last Modified filter covers the last 25 months.');
+      // No separate history report: the daily SO report is used. With its "Date Last Modified" filter set to
+      // "In the Past" it already brings every order, so the regular sync is the backfill.
+      lock.releaseLock();
+      Logger.log('No ' + prop + ' set: running the daily sync, which loads history when the SO report\'s Date Last Modified filter is "In the Past".');
+      ok = true; msg = 'ran bwrSyncFromReports (no history report set)';
+      bwrSyncFromReports();
+      return;
     }
     api = new BwrApi_(started + 25 * 60 * 1000);
     const rows = bwrReadReport_(api, prop);
