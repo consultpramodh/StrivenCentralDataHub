@@ -32,6 +32,7 @@
  *   bwrCheckStrivenLinks() Says whether SO numbers and customer names link to Striven, and why not.
  *   bwrReportProbe()      Reads one row of each report and logs which columns were recognised.
  *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
+ *   bwrSetupTargets()     Creates the BWR_TARGETS tab (store × month rows to fill in). Safe to run again: adds missing rows only.
  *   doGet()               Serves the page (used by the web app deployment).
  *
  * Script Properties
@@ -74,6 +75,17 @@
  * Sales-type orders written by the Service team show as the store "Service team sales". The range label in the
  * six-month chart no longer hides behind the bars.
  *
+ * Version 9.0 (2026-12-15) — labels match Striven (Quoted, Approved On, In Progress, Fully Invoiced, SO Total, SO Type,
+ * Sales Rep). The trend switches between two-week periods and the last 13 months, each month against the same month a
+ * year before. "Days from Created to Fully Invoiced" replaces "How long jobs take": one set of jobs per SO type, the
+ * average days of each step add up exactly to the whole job (a medians-per-step view could not). Service is timed from
+ * Created to In Progress (when Striven gives that date) to the service task Done to Fully Invoiced, and every task type
+ * (install, delivery, service, go-back) is read from BWR_JOB_TASKS. Open sales orders are shown by age (under 30, 30–59,
+ * 60–89, 90–179, 180 days or more), by status, store or SO Type, with every open quote counted, not only the last 90
+ * days. Store targets: monthly targets for Approved SO Total in a new Hub tab BWR_TARGETS (run bwrSetupTargets() once),
+ * shown as month-to-date against target with the projected month end, and as a line in the monthly trend.
+ * The page works on phones and tablets (tap a chart to read it).
+ *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
 
@@ -82,7 +94,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '8.6.0 · 2026-12-15';
+const BWR_VERSION = '9.0.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -104,8 +116,14 @@ const BWR = {
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
   INVOICE_STATUS: { NO: 167, PARTIAL: 168, FULL: 169 },
   INSTALL_DONE_TEXT: /completely done/i,
-  TARGETS: { quoteToApproved: 14, approvedToInstalled: 21, installedToInvoiced: 3, quoteStale: 30, approvedNotInvoiced: 30 },
-  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG' },
+  // Goals in days. inProgressToServiced / servicedToInvoiced time Service Work Orders; serviceNotDone puts an In Progress
+  // service order on the follow-up list when its service task is still not Done after that many days.
+  TARGETS: { quoteToApproved: 14, approvedToInstalled: 21, installedToInvoiced: 3, quoteStale: 30, approvedNotInvoiced: 30,
+    inProgressToServiced: 14, servicedToInvoiced: 3, serviceNotDone: 14 },
+  AGE_BANDS: [30, 60, 90, 180],    // open sales orders: under 30, 30–59, 60–89, 90–179, 180 days or more
+  MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
+  TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
   // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
@@ -133,6 +151,9 @@ const BWR = {
   DATASET_KEY: 'BWR_SALES_FUNNEL',
 };
 
+// BWR_TARGETS: one row per store (or Service, or the online store) and month. Sales Rep is kept blank for now.
+const BWR_TARGET_COLS = ['Store', 'Month (yyyy-MM)', 'Target: Approved SO Total ($)', 'Sales Rep (later)'];
+
 // Sheet columns. Some are no longer read; they stay so existing sheets keep their column positions.
 const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'CustomerId', 'Customer', 'Total',
   'StatusId', 'Status', 'InvoiceStatusId', 'DateCreated', 'ApprovedDate', 'InvoicedDate', 'LastUpdated', 'IsChangeOrder', 'ParentId', 'StoreSource', 'DetailSyncedAt', 'NeedsDetail',
@@ -150,6 +171,7 @@ function bwrSetup() {
   bwrEnsureSheet_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS);
   bwrEnsureSheet_(ss, BWR.SHEETS.state, ['Key', 'Value']);
   bwrEnsureSheet_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS);
+  bwrEnsureSheet_(ss, BWR.SHEETS.targets, BWR_TARGET_COLS);
   ScriptApp.getProjectTriggers()
     .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
@@ -205,6 +227,33 @@ function bwrCheckStrivenLinks() {
       : 'Striven ' + k[1] + ' links OFF: open any ' + k[1] + ' in Striven and paste its address into Script Property ' + BWR.LINKS[k[0] + 'Prop'] + '.');
   });
 }
+/**
+ * Creates the BWR_TARGETS tab if needed and adds a row for every store (and Service, and online) for this month and the
+ * next 12, with the target left blank for you to fill in. Rows already there are left as they are. Writes nothing else.
+ * Columns: Store | Month (yyyy-MM) | Target (Approved SO Total, $) | Sales Rep (leave blank: kept for targets per rep later).
+ */
+function bwrSetupTargets() {
+  const ss = SpreadsheetApp.openById(BWR.SHEET_ID);
+  const sh = bwrEnsureSheet_(ss, BWR.SHEETS.targets, BWR_TARGET_COLS);
+  const have = {};
+  bwrReadTargets_(ss).forEach(t => { have[t.store + '|' + t.month + '|' + t.rep] = true; });
+  const inputs = bwrLoadModelInputs_(ss);
+  const units = {};
+  bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts).forEach(o => { if (o.Unit !== 'Unassigned') units[o.Unit] = true; });
+  const first = bwrToday_().slice(0, 7) + '-01', add = [];
+  for (let i = 0; i < 13; i++) {
+    const month = bwrAddMonths_(first, i).slice(0, 7);
+    Object.keys(units).sort().forEach(u => { if (!have[u + '|' + month + '|']) add.push([u, month, '', '']); });
+  }
+  if (add.length) {
+    const rng = sh.getRange(sh.getLastRow() + 1, 1, add.length, BWR_TARGET_COLS.length);
+    rng.setNumberFormat('@');
+    rng.setValues(add);
+    sh.getRange(2, 3, sh.getLastRow() - 1, 1).setNumberFormat('#,##0');
+  }
+  Logger.log('BWR_TARGETS: added ' + add.length + ' rows (' + Object.keys(units).sort().join(', ') + '). Fill in column C, then run bwrRefreshSnapshot().');
+}
+
 /** Old name, kept so existing habits and links to it keep working. */
 function bwrRefreshDashboard() { bwrRefreshSnapshot(); }
 /** Kept so an on-edit trigger left over from v5.2 does nothing; bwrSetup() removes that trigger. */
@@ -334,12 +383,19 @@ function bwrPrepareRows_(orders, tasks, opts) {
   BWR.SERVICE_TYPES.forEach(n => { serviceTypes[String(n).trim().toLowerCase()] = true; });
   const closed = [BWR.STATUS.CANCELED, BWR.STATUS.DECLINED, BWR.STATUS.LOST];
   const openQuote = [BWR.STATUS.QUOTED, BWR.STATUS.PENDING];
-  const bySo = {};
+  const bySo = {}, jobBySo = {};
   tasks.forEach(t => { if (t.SOId) (bySo[t.SOId] = bySo[t.SOId] || []).push(t); });
+  (opts.jobTasks || []).forEach(t => { if (t.SOId) (jobBySo[t.SOId] = jobBySo[t.SOId] || []).push(t); });
+  const isDone = t => /^done$/i.test(String(t.Status || '').trim());
+  const isOpen = t => !isDone(t) && !/cancel/i.test(String(t.Status || ''));
+  // The day a task was done: its Start Date (day on site) unless BWR_R.INSTALL_DONE_DATE says the completion date.
+  const doneDay = t => BWR_R.INSTALL_DONE_DATE === 'COMPLETED' ? (t.CompletedDate || t.StartDate) : (t.StartDate || t.CompletedDate);
   const rows = orders
     .filter(o => o.DateCreated && Number(o.StatusId) !== BWR.STATUS.INCOMPLETE && o.Number)
     .map(o => {
-      const ts = bySo[o.SOId] || [];
+      const ts = bySo[o.SOId] || [], jt = jobBySo[o.SOId] || [];
+      const doneOf = k => jt.filter(t => t.Kind === k && isDone(t)).map(doneDay).filter(Boolean).sort();
+      const serviced = doneOf('SERVICE'), delivered = doneOf('DELIVERY'), goBacks = doneOf('GO_BACK');
       const done = ts.filter(t => Number(t.StatusId) === BWR.TASK.DONE && t.DoneDate);
       const full = done.filter(t => !t.InstallResult || BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
       const partial = done.filter(t => t.InstallResult && !BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
@@ -370,9 +426,24 @@ function bwrPrepareRows_(orders, tasks, opts) {
         NeedsInstall: ts.length > 0 || installTypes.indexOf(String(o.Type || '').trim().toLowerCase()) >= 0,
         Closed: closed.indexOf(statusId) >= 0,
         OpenQuote: openQuote.indexOf(statusId) >= 0,
+        ServicedDate: serviced[0] || '',
+        DeliveredDate: delivered[0] || '',
+        HasDelivery: jt.some(t => t.Kind === 'DELIVERY' && !/cancel/i.test(String(t.Status || ''))),
+        HasService: jt.some(t => t.Kind === 'SERVICE' && !/cancel/i.test(String(t.Status || ''))),
+        ServiceOpen: jt.some(t => t.Kind === 'SERVICE' && isOpen(t)),
+        GoBacks: jt.filter(t => t.Kind === 'GO_BACK' && !/cancel/i.test(String(t.Status || ''))).length,
+        LastGoBack: goBacks[goBacks.length - 1] || '',
+        // Approved On from Striven (or the In Progress date); not a date the script stood in with (CREATED, FALLBACK).
+        ApprovedReal: !!(o.ApprovedDate && ['CREATED', 'FALLBACK'].indexOf(o.ApprovedSource) < 0),
       };
     });
   bwrMarkOptions_(rows);
+  rows.forEach(o => {
+    // The day the work was done: the service task for Service, else the install, else the delivery.
+    o.WorkDate = o.Segment === 'service' ? o.ServicedDate : (o.InstalledDate || o.DeliveredDate);
+    o.WorkKind = o.Segment === 'service' ? 'service' : o.InstalledDate || o.NeedsInstall && !o.HasDelivery ? 'install'
+      : o.DeliveredDate || o.HasDelivery ? 'delivery' : o.NeedsInstall ? 'install' : 'none';
+  });
   return rows;
 }
 
@@ -429,44 +500,90 @@ function bwrBacklog_(rows, end) {
   return out;
 }
 
-/** The steps in "How long jobs take". Days are measured on jobs that finished the step in the last 90 days. */
-const BWR_STEPS = {
-  sales: [
-    // Only orders that really waited as a quote: an order approved the day it was written was sold on the spot
-    // (BBQs off the floor, parts, supply-only), and dates the script made up (CREATED, FALLBACK) are left out too.
-    { label: 'Quote → approved', a: 'DateCreated', b: 'ApprovedDate', goal: BWR.TARGETS.quoteToApproved, quoteWait: true,
-      filter: o => ['CREATED', 'FALLBACK'].indexOf(o.ApprovedSource) < 0 && o.ApprovedDate > o.DateCreated },
-    { label: 'Approved → installed', a: 'ApprovedDate', b: 'InstalledDate', goal: BWR.TARGETS.approvedToInstalled },
-    { label: 'Installed → invoiced', a: 'InstalledDate', b: 'InvoicedDate', goal: BWR.TARGETS.installedToInvoiced },
-    { label: 'Quote → invoiced (whole job)', a: 'DateCreated', b: 'InvoicedDate', goal: null, filter: o => !!o.InstalledDate },
-  ],
-  service: [
-    { label: 'Order → invoiced', a: 'DateCreated', b: 'InvoicedDate', goal: null },
-    { label: 'Approved → invoiced', a: 'ApprovedDate', b: 'InvoicedDate', goal: BWR.TARGETS.approvedNotInvoiced },
-  ],
-};
-
-function bwrTiming_(rows, end, step) {
-  const win = { from: bwrAddDays_(end, -(BWR.FUNNEL_DAYS - 1)), to: end };
-  const d = rows.filter(o => o[step.a] && bwrIn_(o[step.b], win) && (!step.filter || step.filter(o)))
-    .map(o => Math.max(0, bwrDaysBetween_(o[step.a], o[step.b])));
-  return { n: d.length, median: bwrPct_(d, 0.5), onTime: step.goal && d.length ? d.filter(x => x <= step.goal).length / d.length : null };
+/**
+ * "Days from Created to Fully Invoiced". One set of jobs per group (SO Type × how the work was done): jobs Fully Invoiced
+ * in the last FUNNEL_DAYS days that have every date the group's steps need. Each step is measured on that same set, so
+ * the average days of the steps add up exactly to the average of the whole job. A date earlier than the one before it
+ * (e.g. invoiced before the install) counts as 0 days for that step, and the job then ends at the later date.
+ * Returns { groups: [{key, label, seg, n, steps: [{label, avg, median, goal, onTime}], whole: {...}, goBacks}], leftOut }.
+ */
+function bwrJobTiming_(rows, end) {
+  const T = BWR.TARGETS, win = { from: bwrAddDays_(end, -(BWR.FUNNEL_DAYS - 1)), to: end };
+  const WORK = { install: 'Install', delivery: 'Delivery', service: 'Service' };
+  const jobs = {}, leftOut = {};
+  const skip = why => { leftOut[why] = (leftOut[why] || 0) + 1; };
+  const ipShare = {};
+  rows.forEach(o => {
+    if (o.Segment === 'online' || !bwrIn_(o.InvoicedDate, win)) return;
+    const key = o.Type + '|' + o.WorkKind;
+    if (o.WorkKind !== 'none' && !o.WorkDate) return skip(o.WorkKind === 'service' ? 'service task not Done' : 'install or delivery not Done');
+    if (o.Segment === 'sales' && !o.ApprovedReal) return skip('no Approved On date');
+    (jobs[key] = jobs[key] || []).push(o);
+    if (o.Segment === 'service') { const c = ipShare[key] = ipShare[key] || { n: 0, real: 0 }; c.n++; if (o.ApprovedReal) c.real++; }
+  });
+  const groups = Object.keys(jobs).map(key => {
+    let list = jobs[key];
+    const o0 = list[0], kind = o0.WorkKind, svc = o0.Segment === 'service';
+    let defs, note = '';
+    if (svc) {
+      // Striven's report gives an In Progress date for few service orders: split that step out only when most have one.
+      const share = ipShare[key] && ipShare[key].n ? ipShare[key].real / ipShare[key].n : 0;
+      if (share >= 0.5) {
+        const before = list.length;
+        list = list.filter(o => o.ApprovedReal);
+        if (before > list.length) leftOut['no In Progress date'] = (leftOut['no In Progress date'] || 0) + before - list.length;
+        defs = [['Created → In Progress', 'DateCreated', 'ApprovedDate', null],
+          ['In Progress → Service Done', 'ApprovedDate', 'WorkDate', T.inProgressToServiced],
+          ['Service Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.servicedToInvoiced]];
+      } else {
+        note = 'Striven\'s sales order report has no In Progress date for most service orders, so Created → In Progress → Service Done is one step. Add an "In Progress On" column to the report to split it.';
+        defs = [['Created → Service Done', 'DateCreated', 'WorkDate', T.inProgressToServiced],
+          ['Service Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.servicedToInvoiced]];
+      }
+    } else if (kind === 'none') {
+      defs = [['Created → Approved', 'DateCreated', 'ApprovedDate', T.quoteToApproved],
+        ['Approved → Fully Invoiced', 'ApprovedDate', 'InvoicedDate', T.approvedNotInvoiced]];
+    } else {
+      defs = [['Created → Approved', 'DateCreated', 'ApprovedDate', T.quoteToApproved],
+        ['Approved → ' + WORK[kind] + ' Done', 'ApprovedDate', 'WorkDate', T.approvedToInstalled],
+        [WORK[kind] + ' Done → Fully Invoiced', 'WorkDate', 'InvoicedDate', T.installedToInvoiced]];
+    }
+    // Each job: the step dates in order, each no earlier than the one before.
+    const per = list.map(o => {
+      const d = [o[defs[0][1]]].concat(defs.map(x => o[x[2]]));
+      for (let i = 1; i < d.length; i++) if (d[i] < d[i - 1]) d[i] = d[i - 1];
+      return { steps: defs.map((x, i) => bwrDaysBetween_(d[i], d[i + 1])), whole: bwrDaysBetween_(d[0], d[d.length - 1]), o: o };
+    });
+    const n = per.length, avg = a => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+    const stat = (vals, goal) => ({ avg: avg(vals), median: bwrPct_(vals, 0.5), goal: goal, onTime: goal ? vals.filter(x => x <= goal).length / (vals.length || 1) : null });
+    const steps = defs.map((x, i) => Object.assign({ label: x[0] }, stat(per.map(p => p.steps[i]), x[3])));
+    const wholeGoal = defs.every(x => x[3]) ? defs.reduce((t, x) => t + x[3], 0) : null;
+    const gb = per.filter(p => p.o.GoBacks > 0);
+    const added = gb.map(p => p.o.LastGoBack && p.o.WorkDate && p.o.LastGoBack > p.o.WorkDate ? bwrDaysBetween_(p.o.WorkDate, p.o.LastGoBack) : 0);
+    return { key: key, seg: o0.Segment, type: o0.Type, kind: kind,
+      label: svc ? o0.Type : o0.Type + (kind === 'none' ? ', no install or delivery' : kind === 'install' ? ', installed' : ', delivered'),
+      n: n, steps: steps, whole: stat(per.map(p => p.whole), wholeGoal), note: note,
+      goBacks: gb.length ? { n: gb.length, avgDays: avg(added) } : null };
+  }).filter(g => g.n > 0).sort((a, b) => (a.seg === 'service') - (b.seg === 'service') || b.n - a.n);
+  return { groups: groups, leftOut: leftOut, days: BWR.FUNNEL_DAYS };
 }
 
 /** The "Orders to chase" reasons, in priority order. Each order lands in at most one. */
 function bwrActionDefs_() {
   const T = BWR.TARGETS;
   return [
-    { key: 'installProblem', label: 'Install partly done, not finished', since: 'ApprovedDate', segs: ['sales'],
+    { key: 'installProblem', label: 'Install Partially Completed, not finished', since: 'ApprovedDate', segs: ['sales'],
       test: o => !!o.InstallProblem && !o.InstalledDate && !o.Closed },
-    { key: 'installedNotInvoiced', label: 'Installed, not invoiced after ' + T.installedToInvoiced + ' days', since: 'InstalledDate', segs: ['sales'],
+    { key: 'installedNotInvoiced', label: 'Install Done over ' + T.installedToInvoiced + ' days ago, not Fully Invoiced', since: 'InstalledDate', segs: ['sales'],
       test: (o, age) => !!o.InstalledDate && !o.InvoicedDate && age(o.InstalledDate) > T.installedToInvoiced },
-    { key: 'approvedNoInstall', label: 'Approved over ' + T.approvedToInstalled + ' days ago, no install booked', since: 'ApprovedDate', segs: ['sales'],
+    { key: 'approvedNoInstall', label: 'Approved over ' + T.approvedToInstalled + ' days ago, no install task scheduled', since: 'ApprovedDate', segs: ['sales'],
       test: (o, age) => !!o.ApprovedDate && !o.Closed && o.NeedsInstall && !o.InstalledDate && !o.InstallScheduled && !o.InstallProblem &&
         age(o.ApprovedDate) > T.approvedToInstalled },
-    { key: 'approvedNotInvoiced', label: 'Approved over ' + T.approvedNotInvoiced + ' days ago, not invoiced', since: 'ApprovedDate', segs: ['service', 'online'],
+    { key: 'serviceNotDone', label: 'In Progress over ' + T.serviceNotDone + ' days, service task not Done', since: 'DateCreated', segs: ['service'],
+      test: (o, age) => !o.Closed && !o.InvoicedDate && !o.ServicedDate && !o.OpenQuote && age(o.DateCreated) > T.serviceNotDone },
+    { key: 'approvedNotInvoiced', label: 'Approved over ' + T.approvedNotInvoiced + ' days ago, not Fully Invoiced', since: 'ApprovedDate', segs: ['service', 'online'],
       test: (o, age) => !!o.ApprovedDate && !o.InvoicedDate && !o.Closed && age(o.ApprovedDate) > T.approvedNotInvoiced },
-    { key: 'staleQuote', label: 'Quote open over ' + T.quoteStale + ' days, no answer yet', since: 'DateCreated', segs: ['sales', 'service'],
+    { key: 'staleQuote', label: 'Quoted over ' + T.quoteStale + ' days ago, not Approved', since: 'DateCreated', segs: ['sales', 'service'],
       test: (o, age) => o.OpenQuote && o.OptionLead && age(o.DateCreated) > T.quoteStale && age(o.DateCreated) <= BWR.FUNNEL_DAYS },
   ];
 }
@@ -510,10 +627,87 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   const lastYear = { from: bwrAddDays_(cur.from, -364), to: bwrAddDays_(cur.to, -364) }; // 52 weeks back: same weekdays
   const ctx = { periods: periods, cur: cur, prev: periods[periods.length - 2], asOf: asOf, lastYear: lastYear.from >= dataFrom ? lastYear : null,
     actions: bwrActionMap_(all, asOf), maxItems: opts.maxItems || BWR.MAX_ITEMS_PAGE };
+  ctx.months = bwrMonths_(asOf, dataFrom);
+  ctx.targets = bwrTargetIndex_(inputs.targets || []);
+  ctx.unitRows = {};
+  all.forEach(o => { (ctx.unitRows[o.Unit] = ctx.unitRows[o.Unit] || []).push(o); });
   const views = bwrViews_(all);
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
-  return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods };
+  return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods,
+    months: ctx.months, open: opts.only ? [] : bwrOpenOrders_(all, asOf) };
+}
+
+/**
+ * The months in the monthly trend, oldest first: this month to date and the 12 before it, each with the same days a year
+ * earlier (ly). A month (or its last-year twin) the Hub has no data for is marked has: false / ly: null.
+ */
+function bwrMonths_(asOf, dataFrom) {
+  const lastDay = bwrAddDays_(asOf, -1); // the nightly sync has everything up to yesterday
+  const thisMonth = lastDay.slice(0, 7) + '-01', out = [];
+  const MO = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const ok = from => dataFrom <= bwrAddDays_(from, 7); // a week missing at the start of the data is tolerated
+  for (let i = BWR.MONTHS - 1; i >= 0; i--) {
+    const from = bwrAddMonths_(thisMonth, -i), end = bwrAddDays_(bwrAddMonths_(from, 1), -1);
+    const partial = i === 0 && lastDay < end, to = partial ? lastDay : end;
+    const lyFrom = bwrAddMonths_(from, -12), lyEnd = bwrAddDays_(bwrAddMonths_(lyFrom, 1), -1);
+    const lyTo = partial ? bwrAddMonths_(to, -12) : lyEnd;
+    out.push({ from: from, to: to, partial: partial, has: ok(from),
+      label: MO[+from.slice(5, 7) - 1] + ' ' + from.slice(0, 4) + (partial ? ' (to ' + MO[+to.slice(5, 7) - 1] + ' ' + (+to.slice(8, 10)) + ')' : ''),
+      short: MO[+from.slice(5, 7) - 1] + ' ' + from.slice(2, 4),
+      ly: ok(lyFrom) ? { from: lyFrom, to: lyTo < lyFrom ? lyFrom : lyTo } : null });
+  }
+  return out;
+}
+
+/** "2026-12-01" + n months -> "2027-03-01" (day kept; used on first days of months). */
+function bwrAddMonths_(day, n) {
+  const y = +day.slice(0, 4), m = +day.slice(5, 7) - 1 + n, d = day.slice(8, 10);
+  const yy = y + Math.floor(m / 12), mm = ((m % 12) + 12) % 12 + 1;
+  return yy + '-' + ('0' + mm).slice(-2) + '-' + d;
+}
+
+/**
+ * Where an order stands today, if it is open: 'quote' (Quoted / Pending Approval; one row per job, at its biggest
+ * option), 'todo' (Approved, its install / delivery / service task not Done), 'done' (task Done, not Fully Invoiced) or
+ * 'notask' (Approved, no task, not Fully Invoiced). since = the date its age counts from. null when not open.
+ */
+function bwrOpenStage_(o, asOf) {
+  if (o.Closed) return null;
+  if (o.OpenQuote && !o.ApprovedDate) return o.OptionLead ? { stage: 'quote', since: o.DateCreated } : null;
+  if (!o.ApprovedDate || o.ApprovedDate > asOf || o.InvoicedDate) return null;
+  if (o.WorkDate) return { stage: 'done', since: o.WorkDate };
+  if (o.WorkKind !== 'none' || o.HasService) return { stage: 'todo', since: o.ApprovedDate };
+  return { stage: 'notask', since: o.ApprovedDate };
+}
+
+/** Every open order, compact, for the page to group by age / status / store / SO Type in any view. */
+function bwrOpenOrders_(rows, asOf) {
+  const out = [];
+  rows.forEach(o => {
+    const s = bwrOpenStage_(o, asOf);
+    if (!s) return;
+    out.push([o.SOId, o.Number, o.Customer || '(no name)', o.CustomerId || '', o.Store, o.Segment, o.Type, o.Rep,
+      Math.round(o.Total), s.stage, s.since ? Math.max(0, bwrDaysBetween_(s.since, asOf)) : 0]);
+  });
+  return out;
+}
+
+/** BWR_TARGETS rows -> {unit: {'yyyy-MM': target $}} (store-level rows only; rows with a Sales Rep are for later). */
+function bwrTargetIndex_(list) {
+  const idx = {};
+  list.forEach(t => { if (!t.rep && t.store && t.month && t.target > 0) (idx[t.store] = idx[t.store] || {})[t.month] = (idx[t.store][t.month] || 0) + t.target; });
+  return idx;
+}
+
+/** Reads BWR_TARGETS: [{store, month: 'yyyy-MM', target, rep}]. Missing tab = no targets. */
+function bwrReadTargets_(ss) {
+  const sh = ss.getSheetByName(BWR.SHEETS.targets);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, BWR_TARGET_COLS.length).getValues().map(r => {
+    const m = bwrIsDate_(r[1]) ? bwrDay_(r[1]).slice(0, 7) : String(r[1] || '').trim().slice(0, 7);
+    return { store: String(r[0] || '').trim(), month: /^\d{4}-\d{2}$/.test(m) ? m : '', target: bwrRMoney_(r[2]), rep: String(r[3] || '').trim() };
+  }).filter(t => t.store && t.month);
 }
 
 /** The views in the picker: Whole company, All showrooms, each store, Service, Online. */
@@ -532,10 +726,10 @@ function bwrViews_(all) {
   Object.keys(stores).sort((a, b) => (a === 'Unassigned') - (b === 'Unassigned') || a.localeCompare(b)).forEach(st => {
     const rows = sales.filter(o => o.Store === st);
     views.push({ name: st, kind: 'sales', rows: rows, quoteRows: rows, others: sales.filter(o => o.Store !== st),
-      breakdown: { title: 'by sales rep', key: 'Rep', rows: rows } });
+      breakdown: { title: 'by Sales Rep', key: 'Rep', rows: rows } });
   });
   if (service.length) views.push({ name: 'Service', kind: 'service', rows: service, quoteRows: service,
-    breakdown: { title: 'by service rep', key: 'Rep', rows: service } });
+    breakdown: { title: 'by Sales Rep', key: 'Rep', rows: service } });
   if (online.length) views.push({ name: 'Online (' + BWR.ONLINE_STORE + ')', kind: 'online', rows: online, quoteRows: online, breakdown: null });
   return views;
 }
@@ -573,7 +767,7 @@ function bwrBuildView_(v, ctx) {
     : f === 'usd' ? usd(nr.lo) + '–' + usd(nr.hi) : num(nr.lo) + '–' + num(nr.hi);
   const ok = x => x !== null && x !== undefined && isFinite(x);
   const quoted = v.kind === 'whole' || v.kind === 'sales';
-  const what = v.kind === 'service' ? 'service orders' : v.kind === 'online' ? 'online orders' : 'quotes';
+  const what = v.kind === 'service' ? 'new Service Work Orders' : v.kind === 'online' ? 'new online orders' : 'new quotes (Quoted)';
 
   // Numbers per two-week period (st[L] = this period, st[L - 1] = last period), and the same two weeks last year.
   const statsFor = r => ({ m: bwrActivity_(v.rows, r), q: bwrActivity_(v.quoteRows, r),
@@ -585,14 +779,14 @@ function bwrBuildView_(v, ctx) {
 
   // ---- Key figures
   const K = {
-    quotes: { label: v.kind === 'service' ? 'Service orders' : v.kind === 'online' ? 'Online orders' : 'Quotes written', f: 'n', val: s => s.q.created.n },
-    yes: { label: 'Said yes, last 90 days', f: 'pct', series: closeSeries },
-    jobs: { label: 'Jobs approved', f: 'n', val: s => s.m.approved.n },
-    avg: { label: 'Average job', f: 'usd', val: s => s.m.approved.n ? s.m.approved.usd / s.m.approved.n : null },
-    approved: { label: 'Approved sales', f: 'usd', val: s => s.m.approved.usd },
-    invoiced: { label: 'Fully invoiced', f: 'usd', val: s => s.m.invoiced.usd },
-    sales: { label: 'Online sales', f: 'usd', val: s => s.m.created.usd },
-    avgOrder: { label: 'Average online order', f: 'usd', val: s => s.m.created.n ? s.m.created.usd / s.m.created.n : null },
+    quotes: { label: v.kind === 'service' ? 'New Service Work Orders' : v.kind === 'online' ? 'New online orders' : 'New quotes (Quoted)', f: 'n', val: s => s.q.created.n },
+    yes: { label: 'Customers who Approved, 90 days', f: 'pct', series: closeSeries },
+    jobs: { label: 'Orders Approved', f: 'n', val: s => s.m.approved.n },
+    avg: { label: 'Average Approved SO', f: 'usd', val: s => s.m.approved.n ? s.m.approved.usd / s.m.approved.n : null },
+    approved: { label: 'Approved SO Total', f: 'usd', val: s => s.m.approved.usd },
+    invoiced: { label: 'Fully Invoiced SO Total', f: 'usd', val: s => s.m.invoiced.usd },
+    sales: { label: 'Online SO Total', f: 'usd', val: s => s.m.created.usd },
+    avgOrder: { label: 'Average online SO', f: 'usd', val: s => s.m.created.n ? s.m.created.usd / s.m.created.n : null },
   };
   const kpis = { whole: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'], sales: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'],
     service: ['quotes', 'jobs', 'avg', 'approved', 'invoiced'], online: ['quotes', 'sales', 'avgOrder', 'invoiced'] }[v.kind];
@@ -662,20 +856,8 @@ function bwrBuildView_(v, ctx) {
     others = { n: os[L], prev: os[L - 1], lo: oNr ? oNr.lo : null, hi: oNr ? oNr.hi : null, dir: bwrVsNormal_(os[L], oNr) };
   }
 
-  // ---- How long jobs take
-  const stepList = v.kind === 'service' || v.kind === 'online' ? BWR_STEPS.service.map(s => [s, v.rows])
-    : BWR_STEPS.sales.map(s => [s, v.quoteRows]).concat(v.kind === 'whole'
-      ? [[Object.assign({}, BWR_STEPS.service[1], { label: 'Service: approved → invoiced' }), v.rows.filter(o => o.Segment === 'service')]] : []);
-  const steps = stepList.map(([s, rows]) => {
-    const t = bwrTiming_(rows, cur.to, s);
-    let note = '';
-    if (s.quoteWait) {
-      const win = { from: bwrAddDays_(cur.to, -(BWR.FUNNEL_DAYS - 1)), to: cur.to };
-      const spot = rows.filter(o => bwrIn_(o.ApprovedDate, win) && o.ApprovedDate === o.DateCreated).length;
-      if (spot) note = 'Leaves out ' + num(spot) + ' orders approved the day they were written (sold on the spot).';
-    }
-    return { label: s.label, median: t.n ? t.median : null, goal: s.goal || null, n: t.n, onTime: t.onTime, note: note };
-  });
+  // ---- Days from Created to Fully Invoiced (one set of jobs per group; step averages add up to the whole)
+  const timing = bwrJobTiming_(v.rows, cur.to);
 
   // ---- Orders to chase
   const chaseRows = v.rows.filter(o => ctx.actions[o.SOId]).sort((a, c) => c.Total - a.Total);
@@ -703,33 +885,63 @@ function bwrBuildView_(v, ctx) {
     return { key: g.key, usd: usdBy, n: nBy };
   });
 
-  // ---- Work in hand today: money sitting at each step of the job, as of asOf
+  // ---- Open sales orders today, by where they stand (every age; the page splits them by age, store and SO Type)
   let pipeline = null;
   if (v.kind !== 'online') {
-    const recent = bwrAddDays_(ctx.asOf, -(BWR.FUNNEL_DAYS - 1));
-    const stage = (label, test) => { const l = v.rows.filter(test); return { label: label, n: l.length, usd: l.reduce((s, o) => s + o.Total, 0) }; };
-    // Open quotes: one per job, at its biggest option; options left open after the customer chose another are dropped.
-    const openQ = v.rows.filter(o => o.OpenQuote && !o.ApprovedDate && o.DateCreated >= recent);
-    const leads = openQ.filter(o => o.OptionLead);
-    const sold = o => !!o.ApprovedDate && o.ApprovedDate <= ctx.asOf && !o.Closed && !o.InvoicedDate;
-    pipeline = [
-      { label: 'Open quotes', n: leads.length, usd: leads.reduce((s, o) => s + o.Total, 0), quotes: openQ.length,
-        chosen: openQ.filter(o => o.OptionChosen).length, extra: openQ.filter(o => !o.OptionChosen && !o.OptionLead).length },
-      stage('Sold, install to do', o => sold(o) && o.NeedsInstall && !o.InstalledDate),
-      stage('Installed, to invoice', o => sold(o) && !!o.InstalledDate),
-      stage('Sold, no install, to invoice', o => sold(o) && !o.NeedsInstall && !o.InstalledDate),
-    ];
+    const st = {};
+    v.rows.forEach(o => { const x = bwrOpenStage_(o, ctx.asOf); if (x) { const t = st[x.stage] = st[x.stage] || { n: 0, usd: 0 }; t.n++; t.usd += o.Total; } });
+    const openQ = v.rows.filter(o => o.OpenQuote && !o.ApprovedDate && !o.Closed);
+    pipeline = { stages: st, quotes: openQ.length, chosen: openQ.filter(o => o.OptionChosen).length,
+      extra: openQ.filter(o => !o.OptionChosen && !o.OptionLead).length };
+  }
+
+  // ---- Month by month: this month to date and the 12 before, each against the same days a year earlier
+  const mStat = r => r ? { m: bwrActivity_(v.rows, r), q: bwrActivity_(v.quoteRows, r) } : null;
+  const mSt = ctx.months.map(mo => mo.has ? mStat(mo) : null), mLy = ctx.months.map(mo => mo.ly ? mStat(mo.ly) : null);
+  const monthly = kpis.map(k => {
+    const d = K[k];
+    const val = (s2, mo) => k === 'yes' ? (mo && quoted ? bwrCloseRate_(v.quoteRows, mo.to).rate : null) : s2 ? d.val(s2) : null;
+    const clean = x => ok(x) ? x : null;
+    const row = { key: k, series: ctx.months.map((mo, i) => clean(val(mSt[i], mo.has ? mo : null))),
+      ly: ctx.months.map((mo, i) => clean(val(mLy[i], mo.ly))) };
+    if (segs.length && SPLIT[k]) {
+      row.split = segs.map(sg => {
+        const rs = v.rows.filter(o => o.Segment === sg.seg);
+        return { name: sg.name, seg: sg.seg, series: ctx.months.map(mo => mo.has ? clean(d.val({ m: bwrActivity_(rs, mo) })) : null) };
+      });
+      row.stack = !!ADDS_UP[k];
+    }
+    return row;
+  });
+
+  // ---- Store targets (Approved SO Total): this month to date against target, and the target for each month
+  const units = v.kind === 'whole' ? Object.keys(ctx.unitRows) : v.kind === 'service' ? ['Service']
+    : v.kind === 'online' ? [BWR.ONLINE_STORE] : v.wide ? Object.keys(ctx.unitRows).filter(u => (ctx.unitRows[u][0] || {}).Segment === 'sales') : [v.name];
+  const withTarget = units.filter(u => ctx.targets[u]);
+  const monthTarget = ctx.months.map(mo => {
+    const key = mo.from.slice(0, 7);
+    const t = withTarget.reduce((sum, u) => sum + (ctx.targets[u][key] || 0), 0);
+    return t > 0 ? (mo.partial ? t : t) : null;
+  });
+  if (withTarget.length) monthly.forEach(r => { if (r.key === 'approved') r.target = monthTarget; });
+  const curMonth = ctx.months[ctx.months.length - 1];
+  const targets = { month: curMonth.label.replace(/ \(.*$/, ''), units: withTarget.map(u => bwrTargetStatus_(u, ctx.unitRows[u] || [], ctx.targets[u], curMonth))
+    .filter(Boolean).sort((a2, b2) => a2.name.localeCompare(b2.name)), missing: units.filter(u => !ctx.targets[u] && u !== 'Unassigned').sort() };
+  if (targets.units.length > 1) {
+    const tot = { name: 'All together', target: 0, mtd: 0, days: targets.units[0].days, elapsed: targets.units[0].elapsed, daily: [] };
+    targets.units.forEach(u => { tot.target += u.target; tot.mtd += u.mtd; u.daily.forEach((x, i) => { tot.daily[i] = (tot.daily[i] || 0) + x; }); });
+    targets.total = bwrTargetVerdict_(tot);
   }
 
   // ---- Headline: the verdict, then two short sentences
   let title;
   if (qDir === null) title = 'The last two weeks ' + where + '.';
   else title = (qDir < 0 ? 'A slow two weeks ' : qDir > 0 ? 'A busy two weeks ' : 'A normal two weeks ') + where + '.';
-  let text = num(qs[L]) + ' ' + what + ' came in';
+  let text = num(qs[L]) + ' ' + what + ' were created';
   text += qNr ? (qDir < 0 ? ', fewer than the usual ' : qDir > 0 ? ', more than the usual ' : ', about the usual ') + fmtRange(qNr, 'n') + '.'
     : ' (' + num(qs[L - 1]) + ' the two weeks before).';
   const a = v.kind === 'online' ? S.m.created.usd : m1.usd, c = v.kind === 'online' ? Sp.m.created.usd : m0.usd;
-  const subj = v.kind === 'online' ? 'Online sales' : 'Approved sales';
+  const subj = v.kind === 'online' ? 'The online SO Total' : 'The Approved SO Total';
   const still = qDir !== null && ((qDir < 0 && a > c) || (qDir > 0 && a < c)) ? ' still ' : ' ';
   if (!c) text += ' ' + subj + ' came to ' + usd(a) + '.';
   else if (Math.round(a) === Math.round(c)) text += ' ' + subj + ' held at ' + usd(a) + '.';
@@ -743,11 +955,35 @@ function bwrBuildView_(v, ctx) {
   return {
     name: v.name, kind: v.kind,
     headline: { title: title, text: text, slow: qDir },
-    figNote: v.kind === 'whole' ? 'Quotes and "said yes" count Sales only, because service and online orders do not start as quotes. ' +
-      'Jobs, sales and invoices count everything, split into Sales, Service (Service Work Orders) and Online.' : '',
-    figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, steps: steps, chase: chase,
-    aging: aging, pipeline: pipeline,
+    figNote: v.kind === 'whole' ? 'New quotes and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
+      'Orders Approved, SO totals and Fully Invoiced count every sales order, split into Sales, Service (Service Work Orders) and Online.' : '',
+    figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, timing: timing, chase: chase,
+    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets,
+    openFilter: { seg: v.kind === 'whole' ? null : v.kind === 'online' ? 'online' : v.kind === 'service' ? 'service' : 'sales', store: v.wide || v.kind !== 'sales' ? null : v.name },
   };
+}
+
+/** One store's month to date against its target: cumulative Approved SO Total per day, the pace and the verdict. */
+function bwrTargetStatus_(unit, rows, byMonth, mo) {
+  const target = byMonth[mo.from.slice(0, 7)];
+  if (!target) return null;
+  const end = bwrAddDays_(bwrAddMonths_(mo.from, 1), -1), days = bwrDaysBetween_(mo.from, end) + 1;
+  const elapsed = bwrDaysBetween_(mo.from, mo.to) + 1, perDay = [];
+  for (let i = 0; i < elapsed; i++) perDay.push(0);
+  rows.forEach(o => { if (bwrIn_(o.ApprovedDate, mo)) perDay[bwrDaysBetween_(mo.from, o.ApprovedDate)] += o.Total; });
+  const daily = [];
+  perDay.reduce((sum, x, i) => (daily[i] = sum + x), 0);
+  return bwrTargetVerdict_({ name: unit, target: target, mtd: daily[daily.length - 1] || 0, days: days, elapsed: elapsed, daily: daily });
+}
+/** Adds the pace to a {target, mtd, days, elapsed}: projected month end, the gap, and Ahead / On target / Behind. */
+function bwrTargetVerdict_(t) {
+  t.projected = t.elapsed ? t.mtd / t.elapsed * t.days : 0;
+  t.gap = t.projected - t.target;
+  t.pace = t.target * t.elapsed / t.days; // where the store would be today if it sold evenly to the target
+  const r = t.target ? t.projected / t.target : 0;
+  t.status = r >= 1 + BWR.TARGET_BAND ? 'ahead' : r >= 1 - BWR.TARGET_BAND ? 'on' : 'behind';
+  t.daily = t.daily.map(Math.round);
+  return t;
 }
 
 /**
@@ -903,6 +1139,9 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
     version: BWR_VERSION, updated: bwrNice_(bwrToday_()) + ' at ' + bwrNowStamp_().slice(11),
     asOf: bwrNice_(s.asOf), cur: bwrRangeText_(s.cur), prev: bwrRangeText_(s.prev),
     periods: s.periods.map(bwrRangeText_), targets: BWR.TARGETS, views: s.views, models: s.models,
+    months: s.months.map(m => ({ label: m.label, short: m.short, partial: m.partial, has: m.has, ly: !!m.ly,
+      lyLabel: m.ly ? bwrRangeText_(m.ly) : '' })),
+    ageBands: BWR.AGE_BANDS, open: s.open, targetBand: BWR.TARGET_BAND,
     links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
@@ -940,7 +1179,9 @@ function bwrLoadModelInputs_(ss) {
   const tasks = Object.values(bwrReadTable_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS, 'TaskId'));
   const kv = bwrReadState_(ss);
   const props = PropertiesService.getScriptProperties();
-  return { orders, tasks, opts: {
+  const jobTasks = Object.values(bwrReadTable_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, 'TaskId'));
+  return { orders, tasks, targets: bwrReadTargets_(ss), opts: {
+    jobTasks: jobTasks,
     scanStart: kv.scanStart || '',
     installOrderTypes: (props.getProperty('BWR_INSTALL_ORDER_TYPES') || '').split(','),
     repStores: bwrParseRepStores_(props.getProperty('BWR_REP_STORES') || BWR.REP_STORES),
@@ -1017,8 +1258,8 @@ function bwrRenderEmail_(m, when, url) {
   // Orders created by type
   if (m.byType && m.byType.length) {
     const tot = m.byType.reduce((s, t) => s + t.n, 0), totPrev = m.byType.reduce((s, t) => s + t.prev, 0);
-    h += '<tr><td style="background:#F5F7F6;padding:26px 32px 4px"><div style="font-size:20px;font-weight:bold">Orders created by type</div>' +
-      '<div style="font-size:14px;color:#4F5D64;margin:4px 0 10px">' + tot + ' orders written, against ' + totPrev + ' the two weeks before.</div>' +
+    h += '<tr><td style="background:#F5F7F6;padding:26px 32px 4px"><div style="font-size:20px;font-weight:bold">Sales orders created, by SO Type</div>' +
+      '<div style="font-size:14px;color:#4F5D64;margin:4px 0 10px">' + tot + ' sales orders created, against ' + totPrev + ' the two weeks before.</div>' +
       '<table role="presentation" cellspacing="0" cellpadding="0" width="100%" style="border-collapse:collapse;font-size:14px">' +
       m.byType.filter(t => t.n || t.prev).map(t => '<tr><td style="padding:7px 10px 7px 0;border-top:1px solid #DDE3E2">' + esc(t.type) + '</td>' +
         '<td align="right" style="padding:7px 10px 7px 0;border-top:1px solid #DDE3E2;font-weight:bold">' + t.n + '</td>' +
@@ -1027,7 +1268,7 @@ function bwrRenderEmail_(m, when, url) {
   }
   // Orders to chase
   h += '<tr><td style="background:#F5F7F6;padding:26px 32px">' +
-    '<div style="font-size:20px;font-weight:bold">Orders to chase</div>' +
+    '<div style="font-size:20px;font-weight:bold">Sales orders to follow up</div>' +
     '<div style="font-size:14px;color:#4F5D64;margin:4px 0 14px">' + esc(m.chase.n ? m.chase.n + ' orders worth ' + bwrUsd_(m.chase.usd) +
       ' as of ' + when.asOf + '. The biggest:' : 'Nothing overdue as of ' + when.asOf + '.') + '</div>';
   if (m.chase.rows.length) {
@@ -1043,7 +1284,7 @@ function bwrRenderEmail_(m, when, url) {
   if (url) {
     h += '<tr><td style="background:#F5F7F6;padding:4px 32px 30px"><a href="' + esc(url) + '" style="display:inline-block;background:#1E282E;color:#fff;' +
       'text-decoration:none;font-weight:bold;font-size:15px;padding:12px 22px;border-radius:6px">Open the full snapshot</a>' +
-      '<div style="font-size:12px;color:#75838A;margin-top:10px">Stores, reps, what moved approved sales and how long jobs take.</div></td></tr>';
+      '<div style="font-size:12px;color:#75838A;margin-top:10px">Stores and targets, Sales Reps, the last 13 months, open sales orders by age and days from Created to Fully Invoiced.</div></td></tr>';
   }
   return h + '</table></div>';
 }
@@ -1628,7 +1869,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
   /* ---- Sections: a title rail on the left, the evidence on the right */
   main { padding: 8px 0 60px; }
-  .sec { display: grid; grid-template-columns: 260px 1fr; gap: 48px; padding: 44px 0; border-top: 1px solid var(--rule); }
+  .sec { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 48px; padding: 44px 0; border-top: 1px solid var(--rule); }
   .sec:first-child { border-top: 0; }
   .rail h2 { margin: 0 0 10px; font-size: 24px; line-height: 1.15; font-weight: 680; font-variation-settings: "wdth" 84; }
   .rail p { margin: 0; color: var(--ink-2); font-size: 14.5px; max-width: 34ch; }
@@ -1661,6 +1902,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .ln span.dim { font-weight: 400; color: var(--ink-3); }
   .note { color: var(--ink-2); font-size: 14.5px; }
   .plot { background: var(--slab); border-radius: 10px; padding: 26px 28px; }
+  .rail, .plot, .sec > * { min-width: 0; }
 
   /* waterfall */
   .wf { overflow-x: auto; }
@@ -1772,6 +2014,60 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     padding: 7px 10px; border-radius: 6px; max-width: 260px; opacity: 0; transition: opacity .08s; font-feature-settings: var(--mono-num); }
   #tip.on { opacity: 1; }
 
+  /* period switch above the trend */
+  .seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 8px; padding: 3px; gap: 3px; margin-bottom: 12px; flex-wrap: wrap; }
+  .seg button { border: 0; background: none; padding: 7px 12px; border-radius: 6px; cursor: pointer; font-size: 13.5px; color: var(--ink-2); }
+  .seg button[aria-pressed="true"] { background: var(--iron); color: #fff; font-weight: 600; }
+  .tw { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .mtable { margin-top: 20px; }
+  .mtable td.up { color: var(--good); } .mtable td.down { color: var(--bad); }
+
+  /* days from Created to Fully Invoiced */
+  .tg { padding: 16px 0 18px; border-bottom: 1px solid #E1E6E5; }
+  .tg:last-child { border-bottom: 0; }
+  .tg-top { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: baseline; }
+  .tg-top b.nm { font-size: 15px; font-weight: 650; }
+  .tg-top .tot { text-align: right; font-feature-settings: var(--mono-num); }
+  .tg-top .tot b { font-size: 20px; font-weight: 640; }
+  .tg-bar { position: relative; display: flex; height: 22px; margin: 10px 0 8px; }
+  .tg-bar i { display: block; height: 100%; min-width: 2px; border-right: 2px solid var(--slab); }
+  .tg-bar i:first-child { border-radius: 4px 0 0 4px; } .tg-bar i:last-of-type { border-radius: 0 4px 4px 0; border-right: 0; }
+  .tg-bar .goal { position: absolute; top: -4px; width: 2px; height: 30px; background: var(--brass); }
+  .tg-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 18px; font-size: 13px; color: var(--ink-2); }
+  .tg-steps li { font-feature-settings: var(--mono-num); }
+  .tg-steps li b { color: var(--ink); }
+  .tg-steps li i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .tg-steps li .late { color: var(--bad); font-weight: 600; }
+  .tg .sub { margin-top: 6px; }
+
+  /* open sales orders by age */
+  .mx { font-size: 13.5px; }
+  .mx th, .mx td { white-space: nowrap; }
+  .mx td.cell { cursor: pointer; padding: 8px 10px; text-align: right; font-feature-settings: var(--mono-num); border-left: 2px solid var(--slab); }
+  .mx td.cell b { display: block; font-weight: 620; } .mx td.cell small { display: block; color: var(--ink-3); font-size: 12px; }
+  .mx td.cell:hover, .mx td.cell.on { outline: 2px solid var(--iron); outline-offset: -2px; }
+  .mx td.cell.zero { color: var(--ink-3); cursor: default; }
+  .mx tr.tot td { font-weight: 650; border-bottom: 0; }
+  .mx th:first-child, .mx td:first-child { position: sticky; left: 0; z-index: 1; background: var(--slab); }
+  .split-by { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 26px 0 10px; font-size: 13.5px; color: var(--ink-2); }
+  .split-by .seg { margin: 0; }
+  .olist { margin-top: 18px; }
+  .olist h3 { font-size: 15px; margin: 0 0 8px; }
+
+  /* store targets */
+  .tgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .tcard { background: var(--slab); border-radius: 10px; padding: 16px 18px 12px; min-width: 0; }
+  .tcard.total { grid-column: 1 / -1; }
+  .tcard .hd { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .tcard .hd b { font-size: 15px; font-weight: 650; }
+  .pill { font-size: 12px; font-weight: 650; padding: 2px 9px; border-radius: 999px; white-space: nowrap; }
+  .pill.ahead { background: rgba(45,122,85,.13); color: var(--good); } .pill.on { background: rgba(46,62,71,.1); color: var(--bar); }
+  .pill.behind { background: rgba(178,58,46,.12); color: var(--bad); }
+  .tcard .fig2 { margin: 8px 0 2px; font-feature-settings: var(--mono-num); font-size: 13.5px; color: var(--ink-2); }
+  .tcard .fig2 b { font-size: 22px; color: var(--ink); font-weight: 620; margin-right: 4px; }
+  .tcard svg { display: block; width: 100%; height: auto; margin-top: 6px; overflow: visible; }
+  .tcard svg text { font-family: inherit; font-feature-settings: var(--mono-num); }
+
   @media (max-width: 1100px) {
     .figs, .figs.n4 { grid-template-columns: repeat(3, 1fr); }
     .fig:nth-child(3n) { border-right: 0; margin-right: 0; }
@@ -1779,7 +2075,13 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   }
   @media (max-width: 860px) {
     .wrap { padding: 0 20px; }
-    .sec { grid-template-columns: 1fr; gap: 20px; padding: 34px 0; }
+    .tabs { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; -webkit-overflow-scrolling: touch; }
+    .tab { white-space: nowrap; flex: 0 0 auto; }
+    .picker { width: 100%; } .picker select { flex: 1; min-width: 0; }
+    .tgrid { grid-template-columns: repeat(2, 1fr); }
+    .tg-steps { grid-template-columns: 1fr; }
+    .period { margin-top: 30px; } .figs { margin-top: 32px; }
+    .sec { grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 34px 0; }
     .row { grid-template-columns: 110px 1fr 96px; }
     .row .q { display: none; }
     .steps .row { grid-template-columns: 1fr 110px; } .steps .track { grid-column: 1 / -1; grid-row: 2; }
@@ -1789,6 +2091,18 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     .plot.tc { padding: 18px 14px; }
   }
   @media (max-width: 560px) {
+    .tgrid { grid-template-columns: 1fr; }
+    .plot { padding: 18px 14px; }
+    .mx { font-size: 12.5px; } .mx td.cell { padding: 7px 6px; }
+    .mx th:first-child, .mx td:first-child { white-space: normal; min-width: 96px; max-width: 110px; box-shadow: 6px 0 6px -6px rgba(0,0,0,.25); }
+    .mx th { white-space: normal; }
+    .chip, .tab, .seg button, .more { min-height: 38px; }
+    .lede { font-size: 17px; }
+    table.cards thead { display: none; }
+    table.cards tr { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 12px 0; border-bottom: 1px solid #DDE3E2; }
+    table.cards td { border: 0; padding: 0; }
+    table.cards td.c { grid-column: 1; grid-row: 1; } table.cards td.r { grid-column: 2; grid-row: 1; text-align: right; }
+    table.cards td.why { grid-column: 1; grid-row: 2; color: var(--ink-2); font-size: 13px; } table.cards td.days { grid-column: 2; grid-row: 2; text-align: right; font-size: 13px; }
     .figs, .figs.n4 { grid-template-columns: repeat(2, 1fr); }
     .fig:nth-child(3n) { border-right: 1px solid var(--iron-line); margin-right: 22px; }
     .fig:nth-child(2n) { border-right: 0; margin-right: 0; }
@@ -1797,7 +2111,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   }
   @media print {
     body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-    .picker, .chips, .more, .tabs { display: none; } .sec { break-inside: avoid; }
+    .picker, .chips, .more, .tabs, .seg { display: none; } .sec { break-inside: avoid; }
   }
 </style>
 </head>
@@ -1818,61 +2132,72 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
 <main class="wrap">
   <section class="sec" id="s-trend">
-    <div class="rail"><h2>The last 6 months</h2>
+    <div class="rail"><h2 id="trend-title">The last 6 months</h2>
       <p class="say" id="trend-say"></p>
-      <p class="how">One column per two weeks. Pick a measure above the chart.</p>
+      <p class="how" id="trend-how"></p>
       <div class="key" id="trend-key"></div></div>
-    <div><div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div></div>
+    <div><div class="seg" id="trend-mode" role="group" aria-label="Period"></div>
+      <div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div><div id="trend-table"></div></div>
   </section>
   <section class="sec" id="s-types">
-    <div class="rail"><h2>Orders created by type</h2>
+    <div class="rail"><h2>Sales orders created, by SO Type</h2>
       <p class="say" id="types-say"></p>
-      <p class="how">Every sales order written in Striven, by its SO type: quotes, service work orders and online orders alike. One column per two weeks; the table compares these two weeks with the two before.</p>
+      <p class="how">Every sales order created in Striven, by its SO Type: quotes, Service Work Orders and online orders alike. One column per two weeks; the table compares these two weeks with the two before.</p>
       <div class="key" id="types-key"></div></div>
     <div class="plot tc types" id="types"></div>
   </section>
+  <section class="sec" id="s-targets">
+    <div class="rail"><h2 id="targets-title">Store targets</h2>
+      <p class="say" id="targets-say"></p>
+      <p class="how" id="targets-how"></p>
+      <div class="key"><span><i style="background:var(--bar)"></i>Approved SO Total, month to date</span><span><i class="tick" style="background:var(--brass)"></i>Target, spread evenly over the month</span><span><i style="background:repeating-linear-gradient(90deg,var(--ink-3) 0 3px,transparent 3px 6px)"></i>Projected at this month's pace</span></div></div>
+    <div id="targets"></div>
+  </section>
   <section class="sec" id="s-bridge">
-    <div class="rail"><h2>What changed approved sales</h2>
+    <div class="rail"><h2>What changed the Approved SO Total</h2>
       <p class="say" id="bridge-say"></p>
-      <p class="how">Approved sales = jobs approved × the average job. The middle bars show how much each of the two changed the total.</p></div>
+      <p class="how">Approved SO Total = Orders Approved × the Average Approved SO. The middle bars show how much each of the two changed the total.</p></div>
     <div id="bridge"></div>
   </section>
   <section class="sec" id="s-break">
     <div class="rail"><h2 id="break-title"></h2>
       <p class="say" id="break-say"></p>
       <div class="key"><span><i style="background:var(--bar)"></i>These two weeks</span><span><i style="background:var(--steel)"></i>The two weeks before</span>
-        <span id="break-key-q"><i style="background:#C9D2D5;border-radius:5px;width:22px"></i>Normal quotes, the dot is now</span></div></div>
+        <span id="break-key-q"><i style="background:#C9D2D5;border-radius:5px;width:22px"></i>Normal number of new sales orders; the dot is these two weeks</span></div></div>
     <div id="break"></div>
   </section>
   <section class="sec" id="s-steps">
-    <div class="rail"><h2>How long jobs take</h2>
+    <div class="rail"><h2>Days from Created to Fully Invoiced</h2>
       <p class="say" id="steps-say"></p>
-      <p class="how">Typical days = half the jobs took this long or less, counting jobs that finished the step in the last 90 days.</p>
-      <div class="key"><span><i style="background:var(--bar)"></i>Within the goal</span><span><i style="background:var(--bad)"></i>Slower than the goal</span><span><i class="tick" style="background:var(--brass)"></i>Goal</span></div></div>
+      <p class="how" id="steps-how"></p>
+      <div class="key"><span><i style="background:#8FA9C1"></i>First step</span><span><i style="background:#3F678C"></i>Second step</span><span><i style="background:#1F3F5F"></i>Third step</span><span><i class="tick" style="background:var(--brass)"></i>Goal for the whole job</span></div></div>
     <div id="steps"></div>
   </section>
   <section class="sec" id="s-pipe">
-    <div class="rail"><h2>Work in hand</h2>
+    <div class="rail"><h2>Open sales orders, by status and age</h2>
       <p class="say" id="pipe-say"></p>
       <p class="how" id="pipe-how"></p></div>
     <div class="plot" id="pipe"></div>
   </section>
   <section class="sec" id="s-chase">
-    <div class="rail"><h2>Orders to chase</h2>
+    <div class="rail"><h2>Sales orders to follow up</h2>
       <p class="say" id="chase-say"></p>
-      <p class="how" id="chase-how">The chart shows how long each kind has been waiting. Click a row or a button to list one kind; the table is biggest first.</p></div>
+      <p class="how" id="chase-how">The chart shows how long each kind has been waiting. Tap a row or a button to list one kind; the table is biggest SO Total first.</p></div>
     <div id="chase"></div>
   </section>
   <footer>
     <details>
       <summary>How these numbers are worked out</summary>
       <ul>
-        <li>Quotes are sales orders created in Striven. Approved uses Striven's "Approved On" date; service orders count from the day they went In Progress.</li>
-        <li>Customers who said yes: of the customers quoted in the last 90 days, the share who approved at least one quote. A customer with several quotes counts once. Recent quotes have had less time to be answered, so this rises a little as they are decided.</li>
-        <li>Approved sales = jobs approved × the average job. "What changed approved sales" splits the change between those two.</li>
-        <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means quotes fell below it.</li>
-        <li>Installs done counts install tasks marked Done and "Completely Done", dated by the day on site. Fully invoiced means invoices reached the order total.</li>
-        <li>Quote options: quotes for one customer written within 14 days of each other count as options for one job. Once one is approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes in Work in hand and to Quote with no answer.</li>
+        <li>New quotes are sales orders created in Striven (status Quoted or Pending Approval when created). Approved uses Striven's "Approved On" date; Service Work Orders count from the day they went In Progress when Striven's report gives that date, otherwise from the day they were created.</li>
+        <li>Customers who Approved: of the customers quoted in the last 90 days, the share who Approved at least one quote. A customer with several quotes counts once. Recent quotes have had less time to be answered, so this rises a little as they are decided.</li>
+        <li>Approved SO Total = Orders Approved × the Average Approved SO. "What changed the Approved SO Total" splits the change between those two.</li>
+        <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means new quotes fell below it.</li>
+        <li>Task dates: install, delivery, service and go-back tasks from Striven, dated by their Start Date (the day on site) once marked Done. An install counts as Done when its Installation Status is "Completely Done". Fully Invoiced means the invoiced total reached the SO Total.</li>
+        <li>Days from Created to Fully Invoiced: jobs Fully Invoiced in the last 90 days, one set per SO Type and kind of work, so the step averages add up to the whole job. Typical = the median job.</li>
+        <li>The monthly trend compares each month with the same month a year earlier; this month is compared day for day (the 1st to the last sync). The Hub holds data from Dec 2025, so earlier months show no comparison yet.</li>
+        <li>Store targets are the monthly targets for Approved SO Total in the Hub tab BWR_TARGETS. On target = projected month end within ±5% of the target.</li>
+        <li>Quote options: quotes for one customer created within 14 days of each other count as options for one job. Once one is Approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes and to "Quoted, not Approved".</li>
         <li>Sales or Service is decided by the SO type: a Service Work Order is Service, whoever wrote it; every other type is Sales. An order with no type falls back to its sales rep's store. Online orders are the ones named "Online Order #".</li>
         <li>Showrooms (Sales) are all stores; Sales-type orders written by the Service team show as "Service team sales". Orders to chase are worked out every night.</li>
       </ul>
@@ -1887,18 +2212,20 @@ var SNAP = __SNAPSHOT_JSON__;
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var REASONS = {
-    installProblem: 'Install partly done',
-    installedNotInvoiced: 'Installed, not invoiced',
-    approvedNoInstall: 'Approved, no install booked',
-    approvedNotInvoiced: 'Approved, not invoiced',
-    staleQuote: 'Quote with no answer'
+    installProblem: 'Install Partially Completed',
+    installedNotInvoiced: 'Install Done, not Fully Invoiced',
+    approvedNoInstall: 'Approved, no install task',
+    serviceNotDone: 'In Progress, service not Done',
+    approvedNotInvoiced: 'Approved, not Fully Invoiced',
+    staleQuote: 'Quoted, not Approved'
   };
   var REASON_LONG = {
-    installProblem: 'Install partly done, not finished',
-    installedNotInvoiced: 'Installed over ' + SNAP.targets.installedToInvoiced + ' days ago, not invoiced',
-    approvedNoInstall: 'Approved over ' + SNAP.targets.approvedToInstalled + ' days ago, no install booked',
-    approvedNotInvoiced: 'Approved over ' + SNAP.targets.approvedNotInvoiced + ' days ago, not invoiced',
-    staleQuote: 'Quote open over ' + SNAP.targets.quoteStale + ' days, no answer yet'
+    installProblem: 'Install Partially Completed, not finished',
+    installedNotInvoiced: 'Install Done over ' + SNAP.targets.installedToInvoiced + ' days ago, not Fully Invoiced',
+    approvedNoInstall: 'Approved over ' + SNAP.targets.approvedToInstalled + ' days ago, no install task scheduled',
+    serviceNotDone: 'In Progress over ' + SNAP.targets.serviceNotDone + ' days, service task not Done',
+    approvedNotInvoiced: 'Approved over ' + SNAP.targets.approvedNotInvoiced + ' days ago, not Fully Invoiced',
+    staleQuote: 'Quoted over ' + SNAP.targets.quoteStale + ' days ago, not Approved'
   };
 
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
@@ -2000,8 +2327,8 @@ var SNAP = __SNAPSHOT_JSON__;
   }
 
   // ---- The last 6 months: one measure at a time, a column per two weeks
-  var trendKey = null, trendModel = null, trendW = 0;
-  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); } });
+  var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks';
+  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
     var raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))), r = raw / mag;
@@ -2023,6 +2350,16 @@ var SNAP = __SNAPSHOT_JSON__;
     Array.prototype.forEach.call($('trend-tabs').querySelectorAll('.tab'), function (b) {
       b.addEventListener('click', function () { trendKey = b.getAttribute('data-k'); trend(m); });
     });
+    var hasMonths = !!(m.monthly && SNAP.months && SNAP.months.length);
+    $('trend-mode').innerHTML = hasMonths ? '<button data-m="weeks" aria-pressed="' + (trendMode === 'weeks') + '">Last 6 months, every two weeks</button>' +
+      '<button data-m="months" aria-pressed="' + (trendMode === 'months') + '">Last 13 months, against last year</button>' : '';
+    Array.prototype.forEach.call($('trend-mode').querySelectorAll('button'), function (b) {
+      b.addEventListener('click', function () { trendMode = b.getAttribute('data-m'); trend(m); });
+    });
+    if (trendMode === 'months' && hasMonths) { trendMonths(m, f); return; }
+    $('trend-title').textContent = 'The last 6 months';
+    $('trend-how').textContent = 'One column per two weeks. Pick a measure above the chart, or switch to the last 13 months to compare with last year.';
+    $('trend-table').innerHTML = '';
 
     var s = f.series, n = s.length, L = n - 1, ok = s.filter(function (x) { return x != null; });
     var top = Math.max.apply(null, ok.concat(f.hi != null ? [f.hi] : []).concat([f.f === 'pct' ? .1 : 1]));
@@ -2092,6 +2429,75 @@ var SNAP = __SNAPSHOT_JSON__;
     $('trend-say').textContent = say;
   }
 
+  // ---- The last 13 months: a column per month, the same month last year as a mark, the target as a dashed line
+  function trendMonths(m, f) {
+    var row = m.monthly.filter(function (r) { return r.key === f.key; })[0];
+    var M = SNAP.months, n = M.length, L = n - 1, s = row.series, ly = row.ly, tg = row.target || null;
+    var parts = row.stack ? row.split.filter(function (p) { return p.series.some(function (x) { return x; }); }) : null;
+    $('trend-title').textContent = 'The last 13 months';
+    $('trend-how').textContent = 'One column per month; this month runs to the last sync and is compared with the same days last year. ' +
+      'The Hub holds data from Dec 2025, so a month shows last year once the Hub has that month.';
+    $('trend-key').innerHTML = (parts ? parts.map(function (p) { return '<span><i style="background:' + SEG_COL[p.seg] + '"></i>' + esc(p.name) + '</span>'; }).join('')
+        : '<span><i style="background:var(--bar)"></i>This month to date</span><span><i style="background:var(--steel)"></i>Earlier months</span>') +
+      '<span><i style="background:#C0703A;height:3px"></i>Same month last year</span>' +
+      (tg ? '<span><i style="background:repeating-linear-gradient(90deg,var(--brass) 0 4px,transparent 4px 7px);height:3px"></i>Target</span>' : '');
+    var vals = s.concat(ly).concat(tg || []).filter(function (x) { return x != null; });
+    var top = Math.max.apply(null, vals.concat([f.f === 'pct' ? .1 : 1]));
+    var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
+    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560,
+      H = narrow ? 250 : 310, ml = narrow ? 46 : 54, mr = 8, mt = 30, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
+    var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(44, slot * .62);
+    var X = function (i) { return ml + slot * i + slot / 2; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(f.label + ', last 13 months') + '">';
+    tk.forEach(function (v) {
+      out += '<line x1="' + ml + '" x2="' + (W - mr) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="' + (v ? '#E0E5E4' : '#B9C3C2') + '"/>';
+      out += '<text x="' + (ml - 10) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="12" fill="var(--ink-3)">' + fmt(v, f.f) + '</text>';
+    });
+    s.forEach(function (v, i) {
+      var last = i === L;
+      if (v != null) {
+        if (parts) {
+          var base = 0;
+          parts.forEach(function (p) {
+            var pv = p.series[i] || 0;
+            if (pv <= 0) return;
+            out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(base + pv) + '" width="' + bw + '" height="' + Math.max(1, Y(base) - Y(base + pv)) + '" fill="' + (last ? SEG_COL[p.seg] : pale(SEG_COL[p.seg])) + '"/>';
+            base += pv;
+          });
+        } else {
+          out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(v) + '" width="' + bw + '" height="' + Math.max(1.5, Y(0) - Y(v)) + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
+        }
+        if (!narrow || last) out += '<text x="' + X(i) + '" y="' + (Y(Math.max(v, ly[i] || 0, tg && tg[i] || 0)) - 7) + '" text-anchor="middle" font-size="' + (last ? 13 : 11) + '"' +
+          (last ? ' font-weight="680" fill="var(--ink)"' : ' fill="var(--ink-3)"') + '>' + fmt(v, f.f) + '</text>';
+      }
+      if (ly[i] != null) out += '<line x1="' + (X(i) - bw / 2 - 4) + '" x2="' + (X(i) + bw / 2 + 4) + '" y1="' + Y(ly[i]) + '" y2="' + Y(ly[i]) + '" stroke="#C0703A" stroke-width="3" stroke-linecap="round"/>';
+      if (tg && tg[i] != null) out += '<line x1="' + (X(i) - slot / 2 + 2) + '" x2="' + (X(i) + slot / 2 - 2) + '" y1="' + Y(tg[i]) + '" y2="' + Y(tg[i]) + '" stroke="var(--brass)" stroke-width="2" stroke-dasharray="4 3"/>';
+      if (!narrow || (L - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(M[i].short) + '</text>';
+      var tip = M[i].label + ': ' + fmt(v, f.f) + (parts ? ' (' + parts.map(function (p) { return p.name + ' ' + fmt(p.series[i], f.f); }).join(', ') + ')' : '') +
+        (ly[i] != null ? '. Same days last year (' + M[i].lyLabel + '): ' + fmt(ly[i], f.f) : '') +
+        (tg && tg[i] != null ? '. Target for the whole month: ' + fmt(tg[i], f.f) : '');
+      out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' + esc(tip) + '"/>';
+    });
+    $('trend').innerHTML = out + '</svg>';
+
+    var cur = s[L], say = f.label + ', ' + M[L].label + ': ' + fmt(cur, f.f) + '. ';
+    if (ly[L] != null) { var c = change(cur, ly[L], f.f); say += 'Same days last year: ' + fmt(ly[L], f.f) + (c ? ' (' + arrow(c.d) + c.t + ')' : '') + '. '; }
+    else say += 'No figure for the same month last year yet. ';
+    if (tg && tg[L] != null) say += 'Target for the month: ' + fmt(tg[L], f.f) + '. ';
+    var bi = -1; s.forEach(function (v, i) { if (v != null && i < L && (bi < 0 || v > s[bi])) bi = i; });
+    if (bi >= 0 && f.f !== 'pct') say += 'Best full month: ' + M[bi].label + ' (' + fmt(s[bi], f.f) + ').';
+    $('trend-say').textContent = say;
+
+    var rows = M.map(function (mo, i) {
+      var c = ly[i] != null ? change(s[i], ly[i], f.f) : null;
+      return '<tr><td>' + esc(mo.label) + '</td><td class="r"><b>' + fmt(s[i], f.f) + '</b></td><td class="r">' + (ly[i] != null ? fmt(ly[i], f.f) : '<span class="sub">—</span>') + '</td>' +
+        '<td class="r ' + (c ? (c.d > 0 ? 'up' : c.d < 0 ? 'down' : '') : '') + '">' + (c ? arrow(c.d) + esc(c.t) : '') + '</td>' +
+        (tg ? '<td class="r">' + (tg[i] != null ? fmt(tg[i], f.f) + '<span class="sub">' + Math.round(100 * (s[i] || 0) / tg[i]) + '% of target</span>' : '') + '</td>' : '') + '</tr>';
+    }).reverse().join('');
+    $('trend-table').innerHTML = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
+      (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
   // ---- Orders created by type: stacked columns over 6 months, then a table for these two weeks
   function types(m) {
     var t = m.byType || [];
@@ -2103,7 +2509,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var up = t.filter(function (x) { return x.dir === 1; }).map(function (x) { return x.type; });
     var down = t.filter(function (x) { return x.dir === -1; }).map(function (x) { return x.type; });
     var lead = t.slice().sort(function (a, b) { return b.n - a.n; })[0];
-    var say = num(cur) + (cur === 1 ? ' order was' : ' orders were') + ' created these two weeks, against ' + num(prev) + ' ' + BEFORE + '. ';
+    var say = num(cur) + (cur === 1 ? ' sales order was' : ' sales orders were') + ' created these two weeks, against ' + num(prev) + ' ' + BEFORE + '. ';
     if (lead && lead.n) say += lead.type + ' had the most: ' + num(lead.n) + '. ';
     if (up.length) say += 'More than normal: ' + list(up) + '. ';
     if (down.length) say += 'Fewer than normal: ' + list(down) + '.';
@@ -2149,37 +2555,171 @@ var SNAP = __SNAPSHOT_JSON__;
     var dt = cur - prev;
     rows += '<tr class="tot"><td>All types</td><td class="r">' + num(cur) + '</td><td class="r hide-s">' + num(prev) + '</td><td class="chg ' + (dt > 0 ? 'up' : dt < 0 ? 'down' : '') + '">' +
       (dt ? arrow(Math.sign(dt)) + num(Math.abs(dt)) : 'same') + '</td><td class="r hide-s">' + usd(t.reduce(function (s, x) { return s + x.usd; }, 0)) + '</td></tr>';
-    $('types').innerHTML = out + '<table><thead><tr><th>SO type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
-      '<th class="r hide-s">Value written</th></tr></thead><tbody>' + rows + '</tbody></table>';
+    $('types').innerHTML = out + '<div class="tw"><table><thead><tr><th>SO Type</th><th class="r">These two weeks</th><th class="r hide-s">Two weeks before</th><th class="chg">Change</th>' +
+      '<th class="r hide-s">SO Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
-  // ---- Work in hand: money at each step, one stacked bar
-  var PIPE = ['#8FA9C1', '#6488AA', '#3F678C', '#1F3F5F'];
+  // ---- Open sales orders: by status, then by age (every open order, from SNAP.open), split by status, store or SO Type
+  var PIPE = ['#8FA9C1', '#6488AA', '#3F678C', '#1F3F5F'], STAGES = ['quote', 'todo', 'done', 'notask'];
+  // SNAP.open rows: [SOId, SO number, customer, customer id, store, segment, SO Type, Sales Rep, SO Total, stage, days]
+  var O = { id: 0, so: 1, cust: 2, cid: 3, store: 4, seg: 5, type: 6, rep: 7, usd: 8, stage: 9, days: 10 };
+  function stageLabel(k, m) {
+    var svc = m.kind === 'service';
+    return { quote: 'Quoted / Pending Approval', todo: svc ? 'In Progress, service not Done' : 'Approved, task not Done',
+      done: svc ? 'Service Done, not Fully Invoiced' : 'Task Done, not Fully Invoiced', notask: 'Approved, no task, not Fully Invoiced' }[k];
+  }
+  function bandLabels() {
+    var b = SNAP.ageBands || [30, 60, 90, 180];
+    return ['Under ' + b[0] + ' days', b[0] + '–' + (b[1] - 1) + ' days', b[1] + '–' + (b[2] - 1) + ' days', b[2] + '–' + (b[3] - 1) + ' days', b[3] + ' days or more'];
+  }
+  function band(d) { var b = SNAP.ageBands || [30, 60, 90, 180]; for (var i = 0; i < b.length; i++) if (d < b[i]) return i; return b.length; }
+  function openFor(m) {
+    var f = m.openFilter || {};
+    return (SNAP.open || []).filter(function (o) { return (!f.seg || o[O.seg] === f.seg) && (!f.store || o[O.store] === f.store); });
+  }
+  function unitOf(o) { return o[O.seg] === 'service' ? 'Service' : o[O.store]; }
+  var pipeState = { by: 'stage', cell: null, all: false };
   function pipe(m) {
     var p = m.pipeline;
     if (!p) { $('s-pipe').style.display = 'none'; return; }
     $('s-pipe').style.display = '';
-    var tot = p.reduce(function (a, x) { return a + x.usd; }, 0);
-    var sold = p.slice(1), soldUsd = sold.reduce(function (a, x) { return a + x.usd; }, 0), soldN = sold.reduce(function (a, x) { return a + x.n; }, 0);
-    var big = sold.slice().sort(function (a, b) { return b.usd - a.usd; })[0];
-    $('pipe-say').textContent = tot ? usd(soldUsd) + ' is sold and not yet invoiced, across ' + num(soldN) + (soldN === 1 ? ' order' : ' orders') + '. ' +
-      (big && big.usd ? 'Most of it is ' + big.label.toLowerCase() + ' (' + usd(big.usd) + '). ' : '') +
-      'Another ' + usd(p[0].usd) + ' is in open quotes' + (p[0].quotes > p[0].n ? ', counting each customer job once at its biggest option' : '') + '.' : 'No open quotes or unfinished orders.';
-    var pq = p[0], why = [];
-    if (pq.chosen) why.push(num(pq.chosen) + (pq.chosen === 1 ? ' option was' : ' options were') + ' left out because the customer approved another');
-    if (pq.extra) why.push(num(pq.extra) + ' smaller ' + (pq.extra === 1 ? 'option is' : 'options are') + ' counted with their biggest one');
-    $('pipe-how').textContent = 'Every order as of today, by where it stands. Bar lengths are dollars. Open quotes are from the last 90 days; quotes for one customer written within ' +
-      (SNAP.targets.optionDays || 14) + ' days of each other are options for one job.' + (why.length ? ' ' + why.join('; ') + '.' : '');
-    if (!tot) { $('pipe').innerHTML = '<div class="empty">Nothing in hand.</div>'; return; }
-    var bar = '<div class="pipe-sum"><span>Open quotes <b>' + usd(p[0].usd) + '</b></span><span>Sold, not yet invoiced <b>' + usd(soldUsd) + '</b></span></div><div class="pipe">' +
-      p.map(function (x, i) {
-        return x.usd > 0 ? '<i style="flex:' + x.usd + ' 1 0;background:' + PIPE[i] + '" data-tip="' + esc(x.label + ': ' + usd(x.usd) + ', ' + num(x.n) + (x.n === 1 ? ' order' : ' orders')) + '"></i>' : '';
+    var list = openFor(m), BL = bandLabels();
+    var by = {}; STAGES.forEach(function (k) { by[k] = { n: 0, usd: 0 }; });
+    var old = 0, tot = 0;
+    list.forEach(function (o) { by[o[O.stage]].n++; by[o[O.stage]].usd += o[O.usd]; tot += o[O.usd]; if (band(o[O.days]) === 4) old += o[O.usd]; });
+    var sold = STAGES.slice(1).reduce(function (a, k) { return a + by[k].usd; }, 0), soldN = STAGES.slice(1).reduce(function (a, k) { return a + by[k].n; }, 0);
+    $('pipe-say').textContent = tot ? usd(tot) + ' is open across ' + num(list.length) + ' sales orders: ' + usd(by.quote.usd) + ' Quoted or Pending Approval, and ' +
+      usd(sold) + ' Approved but not yet Fully Invoiced (' + num(soldN) + (soldN === 1 ? ' order' : ' orders') + '). ' +
+      (old ? usd(old) + ' (' + Math.round(100 * old / tot) + '%) has been open ' + (SNAP.ageBands || [0, 0, 0, 180])[3] + ' days or more.' : '') : 'No open sales orders.';
+    var why = [];
+    if (p.chosen) why.push(num(p.chosen) + (p.chosen === 1 ? ' option was' : ' options were') + ' left out because the customer Approved another');
+    if (p.extra) why.push(num(p.extra) + ' smaller ' + (p.extra === 1 ? 'option is' : 'options are') + ' counted with their biggest one');
+    $('pipe-how').textContent = 'Every open sales order as of today, of any age. Age counts from Created for quotes, from Approved On for Approved orders, and from the task’s Done date for "Done, not Fully Invoiced". ' +
+      'Quotes for one customer created within 14 days of each other are options for one job.' + (why.length ? ' ' + why.join('; ') + '.' : '') + ' Tap a cell to list its sales orders.';
+    if (!tot) { $('pipe').innerHTML = '<div class="empty">Nothing open.</div>'; return; }
+    var bar = '<div class="pipe-sum"><span>Quoted / Pending Approval <b>' + usd(by.quote.usd) + '</b></span><span>Approved, not Fully Invoiced <b>' + usd(sold) + '</b></span></div><div class="pipe">' +
+      STAGES.map(function (k, i) {
+        var x = by[k];
+        return x.usd > 0 ? '<i style="flex:' + x.usd + ' 1 0;background:' + PIPE[i] + '" data-tip="' + esc(stageLabel(k, m) + ': ' + usd(x.usd) + ', ' + num(x.n) + (x.n === 1 ? ' order' : ' orders')) + '"></i>' : '';
       }).join('') + '</div>';
-    var key = '<div class="pipe-k">' + p.map(function (x, i) {
-      return '<div style="border-color:' + PIPE[i] + '"><div class="l">' + esc(x.label) + '</div><div class="v">' + usd(x.usd) + '</div><div class="s">' +
-        (i === 0 ? num(x.n) + (x.n === 1 ? ' customer job' : ' customer jobs') + (x.quotes > x.n ? ', from ' + num(x.quotes) + ' quotes' : '') : num(x.n) + (x.n === 1 ? ' order' : ' orders')) + (x.usd && tot ? ' · ' + Math.round(100 * x.usd / tot) + '%' : '') + '</div></div>';
+    var cards = '<div class="pipe-k">' + STAGES.map(function (k, i) {
+      var x = by[k];
+      return '<div style="border-color:' + PIPE[i] + '"><div class="l">' + esc(stageLabel(k, m)) + '</div><div class="v">' + usd(x.usd) + '</div><div class="s">' +
+        num(x.n) + (k === 'quote' ? (x.n === 1 ? ' customer job' : ' customer jobs') : (x.n === 1 ? ' order' : ' orders')) + (x.usd && tot ? ' · ' + Math.round(100 * x.usd / tot) + '%' : '') + '</div></div>';
     }).join('') + '</div>';
-    $('pipe').innerHTML = bar + key;
+
+    // Age matrix
+    var oneStore = !!(m.openFilter && m.openFilter.store);
+    var SPL = [['stage', 'Status'], [oneStore ? 'rep' : 'store', oneStore ? 'Sales Rep' : 'Store'], ['type', 'SO Type']];
+    if (pipeState.by === 'store' && oneStore) pipeState.by = 'rep';
+    if (pipeState.by === 'rep' && !oneStore) pipeState.by = 'store';
+    var keyOf = { stage: function (o) { return o[O.stage]; }, store: unitOf, rep: function (o) { return o[O.rep]; }, type: function (o) { return o[O.type]; } }[pipeState.by];
+    var nameOf = function (k) { return pipeState.by === 'stage' ? stageLabel(k, m) : k; };
+    var cells = {}, rowsT = {};
+    list.forEach(function (o) {
+      var k = keyOf(o), b = band(o[O.days]), c = cells[k] = cells[k] || [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
+      c[b][0] += o[O.usd]; c[b][1]++; rowsT[k] = (rowsT[k] || 0) + o[O.usd];
+    });
+    var keys = pipeState.by === 'stage' ? STAGES.filter(function (k) { return cells[k]; }) : Object.keys(cells).sort(function (a, b) { return rowsT[b] - rowsT[a]; });
+    var mxc = 1; keys.forEach(function (k) { cells[k].forEach(function (c) { if (c[0] > mxc) mxc = c[0]; }); });
+    function cell(k, b, c) {
+      var id = k + '|' + b, on = pipeState.cell === id;
+      if (!c[1]) return '<td class="cell zero">—</td>';
+      var a = b < 0 ? 0 : .08 + .5 * c[0] / mxc;
+      return '<td class="cell' + (on ? ' on' : '') + '" tabindex="0" role="button" data-c="' + esc(id) + '" style="background:rgba(185,138,46,' + a.toFixed(3) + ')"><b>' + usd(c[0]) + '</b><small>' + num(c[1]) + '</small></td>';
+    }
+    var colT = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]];
+    keys.forEach(function (k) { cells[k].forEach(function (c, b) { colT[b][0] += c[0]; colT[b][1] += c[1]; }); });
+    var mx = '<div class="split-by">Split by <div class="seg" role="group" aria-label="Split by">' + SPL.map(function (x) {
+      return '<button data-b="' + x[0] + '" aria-pressed="' + (pipeState.by === x[0]) + '">' + x[1] + '</button>'; }).join('') + '</div></div>' +
+      '<div class="tw"><table class="mx"><thead><tr><th>' + esc(SPL.filter(function (x) { return x[0] === pipeState.by; })[0][1]) + '</th>' +
+      BL.map(function (l) { return '<th class="r">' + esc(l) + '</th>'; }).join('') + '<th class="r">All ages</th></tr></thead><tbody>' +
+      keys.map(function (k) {
+        var c = cells[k], all = c.reduce(function (a, x) { return [a[0] + x[0], a[1] + x[1]]; }, [0, 0]);
+        return '<tr><td>' + esc(nameOf(k)) + '</td>' + c.map(function (x, b) { return cell(k, b, x); }).join('') + cell(k, -1, all) + '</tr>';
+      }).join('') +
+      '<tr class="tot"><td>All</td>' + colT.map(function (x) { return '<td class="r">' + usd(x[0]) + '<span class="sub">' + num(x[1]) + '</span></td>'; }).join('') +
+      '<td class="r">' + usd(tot) + '<span class="sub">' + num(list.length) + '</span></td></tr></tbody></table></div>';
+
+    // The sales orders in the chosen cell
+    var olist = '';
+    if (pipeState.cell) {
+      var cp = pipeState.cell.split('|'), ck = cp[0], cb = +cp[1];
+      var pick = list.filter(function (o) { return String(keyOf(o)) === ck && (cb < 0 || band(o[O.days]) === cb); }).sort(function (a, b) { return b[O.usd] - a[O.usd]; });
+      var shown = pipeState.all ? pick : pick.slice(0, 15);
+      olist = '<div class="olist"><h3>' + esc(nameOf(ck)) + ', ' + esc(cb < 0 ? 'all ages' : BL[cb].toLowerCase()) + ': ' + num(pick.length) + (pick.length === 1 ? ' sales order, ' : ' sales orders, ') + usd(pick.reduce(function (a, o) { return a + o[O.usd]; }, 0)) + '</h3>' +
+        '<table class="cards"><thead><tr><th>Customer</th><th class="hide-s">Store</th><th class="hide-s">Sales Rep</th><th class="hide-s">SO Type</th><th>Status</th><th>Days</th><th class="r">SO Total</th></tr></thead><tbody>' +
+        shown.map(function (o) {
+          return '<tr><td class="c"><b>' + to('customer', o[O.cid], esc(o[O.cust]), 'Open ' + o[O.cust] + ' in Striven') + '</b><span class="sub">' +
+            to('order', o[O.id], 'SO ' + esc(o[O.so]) + '<span class="ext" aria-hidden="true"> ↗</span>', 'Open sales order ' + o[O.so] + ' in Striven') + '</span></td>' +
+            '<td class="hide-s">' + esc(unitOf(o)) + '</td><td class="hide-s">' + esc(o[O.rep]) + '</td><td class="hide-s">' + esc(o[O.type]) + '</td>' +
+            '<td class="why">' + esc(stageLabel(o[O.stage], m)) + '</td><td class="days' + (o[O.days] > 60 ? ' old' : '') + '">' + num(o[O.days]) + ' days</td>' +
+            '<td class="r">' + usd(o[O.usd]) + '</td></tr>';
+        }).join('') + '</tbody></table>' + (pick.length > shown.length ? '<button class="more" id="pipe-more">Show all ' + num(pick.length) + '</button>' : '') + '</div>';
+    }
+    $('pipe').innerHTML = bar + cards + mx + olist;
+    Array.prototype.forEach.call(document.querySelectorAll('#pipe .split-by button'), function (b) {
+      b.addEventListener('click', function () { pipeState = { by: b.getAttribute('data-b'), cell: null, all: false }; pipe(m); });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('#pipe td.cell[data-c]'), function (td) {
+      var go = function () { var c = td.getAttribute('data-c'); pipeState.cell = pipeState.cell === c ? null : c; pipeState.all = false; pipe(m); };
+      td.addEventListener('click', go);
+      td.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
+    });
+    if ($('pipe-more')) $('pipe-more').addEventListener('click', function () { pipeState.all = true; pipe(m); });
+  }
+
+  // ---- Store targets: month to date against target, one small chart per store
+  var STATUS_L = { ahead: 'Ahead', on: 'On target', behind: 'Behind' }, STATUS_C = { ahead: 'var(--good)', on: 'var(--bar)', behind: 'var(--bad)' };
+  function tchart(u, big) {
+    var W = big ? 760 : 320, H = big ? 170 : 120, ml = 6, mr = big ? 70 : 54, mt = 14, mb = 22, pw = W - ml - mr, ph = H - mt - mb;
+    var top = Math.max(u.target, u.projected, u.mtd, 1) * 1.08;
+    var X = function (d) { return ml + pw * d / u.days; }, Y = function (v) { return mt + ph - ph * v / top; };
+    var col = STATUS_C[u.status];
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(u.name + ': ' + usd(u.mtd) + ' of ' + usd(u.target) + ', projected ' + usd(u.projected)) + '">';
+    out += '<line x1="' + ml + '" x2="' + (ml + pw) + '" y1="' + Y(0) + '" y2="' + Y(0) + '" stroke="#C2CBCA"/>';
+    out += '<line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(u.days) + '" y2="' + Y(u.target) + '" stroke="var(--brass)" stroke-width="2" stroke-dasharray="5 4"/>';
+    out += '<text x="' + (X(u.days) + 6) + '" y="' + (Y(u.target) + 4) + '" font-size="11.5" fill="#7A5A16">' + usd(u.target) + '</text>';
+    var d = 'M' + X(0) + ' ' + Y(0);
+    u.daily.forEach(function (v, i) { d += 'L' + X(i + 1).toFixed(1) + ' ' + Y(v).toFixed(1); });
+    out += '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2.5" stroke-linejoin="round"/>';
+    if (u.elapsed < u.days) {
+      out += '<line x1="' + X(u.elapsed) + '" y1="' + Y(u.mtd) + '" x2="' + X(u.days) + '" y2="' + Y(u.projected) + '" stroke="var(--ink-3)" stroke-width="1.6" stroke-dasharray="2 3"/>';
+      out += '<text x="' + (X(u.days) + 6) + '" y="' + (Y(u.projected) + 4) + '" font-size="11.5" fill="var(--ink-3)">' + usd(u.projected) + '</text>';
+    }
+    out += '<circle cx="' + X(u.elapsed) + '" cy="' + Y(u.mtd) + '" r="4" fill="' + col + '" stroke="var(--slab)" stroke-width="2"/>';
+    out += '<text x="' + ml + '" y="' + (H - 4) + '" font-size="11" fill="var(--ink-3)">1st</text><text x="' + X(u.days) + '" y="' + (H - 4) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + u.days + 'th</text>';
+    u.daily.forEach(function (v, i) {
+      out += '<rect x="' + (X(i + .5)) + '" y="' + mt + '" width="' + (pw / u.days) + '" height="' + ph + '" fill="transparent" data-tip="' +
+        esc(u.name + ', to day ' + (i + 1) + ': ' + usd(v) + ' (target pace ' + usd(u.target * (i + 1) / u.days) + ')') + '"/>';
+    });
+    return out + '</svg>';
+  }
+  function targets(m) {
+    var t = m.targets || { units: [], missing: [] }, sec = $('s-targets');
+    if (!t.units.length && (m.kind === 'online' || !t.missing.length)) { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    $('targets-title').textContent = (m.openFilter && m.openFilter.store ? 'Target' : 'Store targets') + ', ' + t.month;
+    if (!t.units.length) {
+      $('targets-say').textContent = 'No targets set for ' + t.month + ' yet.';
+      $('targets-how').textContent = 'Run bwrSetupTargets() once in the script editor: it adds a row per store and month to the Hub tab BWR_TARGETS. Fill in the target for the Approved SO Total, then run bwrRefreshSnapshot().';
+      $('targets').innerHTML = '<div class="plot empty">Targets show here once BWR_TARGETS has them.</div>';
+      return;
+    }
+    var u0 = t.units[0], ok2 = t.units.filter(function (u) { return u.status !== 'behind'; }), behind = t.units.filter(function (u) { return u.status === 'behind'; });
+    var say = t.units.length === 1 ? u0.name + ' is ' + STATUS_L[u0.status].toLowerCase() + ': ' + usd(u0.mtd) + ' Approved so far against a ' + usd(u0.target) + ' target, on pace for ' + usd(u0.projected) + '.'
+      : num(ok2.length) + ' of ' + num(t.units.length) + ' are on target or ahead after ' + u0.elapsed + ' of ' + u0.days + ' days.' + (behind.length ? ' Behind: ' + list(behind.map(function (u) { return u.name; })) + '.' : '');
+    if (t.total) say += ' All together: ' + usd(t.total.mtd) + ' of ' + usd(t.total.target) + ', on pace for ' + usd(t.total.projected) + '.';
+    $('targets-say').textContent = say;
+    $('targets-how').textContent = 'Approved SO Total from the 1st of the month to the last sync, against the month’s target in the Hub tab BWR_TARGETS. ' +
+      'On target = on pace to finish within ±' + Math.round(100 * (SNAP.targetBand || .05)) + '% of the target.' + (t.missing.length ? ' No target set for ' + list(t.missing) + '.' : '');
+    var cards = (t.total ? [t.total] : []).concat(t.units);
+    $('targets').innerHTML = '<div class="tgrid">' + cards.map(function (u) {
+      var big = u === t.total || t.units.length === 1;
+      return '<div class="tcard' + (big ? ' total' : '') + '"><div class="hd"><b>' + esc(u.name) + '</b><span class="pill ' + u.status + '">' + STATUS_L[u.status] + '</span></div>' +
+        '<div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')</span></div>' +
+        tchart(u, big) + '</div>';
+    }).join('') + '</div>';
   }
 
   // ---- How long orders to chase have waited: $ per reason, split by age
@@ -2210,13 +2750,13 @@ var SNAP = __SNAPSHOT_JSON__;
     sec.style.display = m.kind === 'online' ? 'none' : '';
     if (!m.bridge) { $('bridge-say').textContent = m.bridgeNote; el.innerHTML = ''; return; }
     var b = m.bridge, J = b.jobs, Z = b.size, dj = J.now - J.before;
-    var jobsLabel = dj > 0 ? num(dj) + ' more ' + (dj === 1 ? 'job' : 'jobs') : dj < 0 ? num(-dj) + ' fewer ' + (dj === -1 ? 'job' : 'jobs') : 'Same number of jobs';
-    var sizeLabel = Math.abs(Z.now - Z.before) < 50 ? 'Same size of job' : Z.now > Z.before ? 'Bigger jobs' : 'Smaller jobs';
-    var say = 'Approved sales ' + (b.end >= b.start ? 'rose' : 'fell') + ' from ' + usd(b.start) + ' to ' + usd(b.end) + '. ';
+    var jobsLabel = dj > 0 ? num(dj) + ' more ' + (dj === 1 ? 'order' : 'orders') : dj < 0 ? num(-dj) + ' fewer ' + (dj === -1 ? 'order' : 'orders') : 'Same number of orders';
+    var sizeLabel = Math.abs(Z.now - Z.before) < 50 ? 'Same size of order' : Z.now > Z.before ? 'Bigger orders' : 'Smaller orders';
+    var say = 'The Approved SO Total ' + (b.end >= b.start ? 'rose' : 'fell') + ' from ' + usd(b.start) + ' to ' + usd(b.end) + '. ';
     var bits = [];
     if (dj) bits.push(jobsLabel.charAt(0).toLowerCase() + jobsLabel.slice(1) + ' were approved (' + J.now + ' against ' + J.before + '), ' +
       (J.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(J.effect)));
-    if (Math.abs(Z.effect) >= 50) bits.push('the average job was ' + (Z.now > Z.before ? 'bigger' : 'smaller') + ' (' + usd(Z.now) + ' against ' + usd(Z.before) + '), ' +
+    if (Math.abs(Z.effect) >= 50) bits.push('the Average Approved SO was ' + (Z.now > Z.before ? 'bigger' : 'smaller') + ' (' + usd(Z.now) + ' against ' + usd(Z.before) + '), ' +
       (Z.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(Z.effect)));
     say += bits.length ? bits.join('; ').replace(/^./, function (c) { return c.toUpperCase(); }) + '.' : '';
     $('bridge-say').textContent = say;
@@ -2237,15 +2777,15 @@ var SNAP = __SNAPSHOT_JSON__;
     }
     function link(i, v) { out += '<line x1="' + (cx(i) + bw / 2) + '" x2="' + (cx(i + 1) - bw / 2) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#97A6AD" stroke-dasharray="3 3"/>'; }
     var j1 = b.start + J.effect;
-    col(0, 0, b.start, 'var(--steel)', usd(b.start), 'The two weeks before', J.before + ' jobs, ' + usd(Z.before) + ' each', 'The two weeks before: ' + usd(b.start));
+    col(0, 0, b.start, 'var(--steel)', usd(b.start), 'The two weeks before', J.before + ' orders, ' + usd(Z.before) + ' each', 'The two weeks before: ' + usd(b.start));
     link(0, b.start);
-    col(1, b.start, j1, J.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(J.effect), jobsLabel, J.now + ' jobs against ' + J.before,
+    col(1, b.start, j1, J.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(J.effect), jobsLabel, J.now + ' orders against ' + J.before,
       jobsLabel + ': ' + signed(J.effect));
     link(1, j1);
     col(2, j1, b.end, Z.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(Z.effect), sizeLabel, usd(Z.now) + ' against ' + usd(Z.before),
       sizeLabel + ' (average ' + usd(Z.now) + ' against ' + usd(Z.before) + '): ' + signed(Z.effect));
     link(2, b.end);
-    col(3, 0, b.end, 'var(--bar)', usd(b.end), 'These two weeks', J.now + ' jobs, ' + usd(Z.now) + ' each', 'These two weeks: ' + usd(b.end));
+    col(3, 0, b.end, 'var(--bar)', usd(b.end), 'These two weeks', J.now + ' orders, ' + usd(Z.now) + ' each', 'These two weeks: ' + usd(b.end));
     el.innerHTML = '<div class="plot wf">' + out + '</svg></div>';
   }
 
@@ -2256,7 +2796,7 @@ var SNAP = __SNAPSHOT_JSON__;
     sec.style.display = '';
     var rows = m.breakdown.rows, isStore = m.breakdown.by === 'by store';
     $('break-key-q').style.display = rows.some(function (r) { return r.lo != null; }) ? '' : 'none';
-    $('break-title').textContent = 'Approved sales ' + m.breakdown.by;
+    $('break-title').textContent = 'Approved SO Total ' + m.breakdown.by;
     var top = rows[0], say = '';
     if (rows.length > 1 && top.cur > 0) say = top.name + ' approved the most: ' + usd(top.cur) + '. ';
     else if (rows.length === 1) say = top.name + ' approved ' + usd(top.cur) + ', against ' + usd(top.prev) + ' ' + BEFORE + '. ';
@@ -2291,32 +2831,54 @@ var SNAP = __SNAPSHOT_JSON__;
     }).join('') + '</div></div>';
   }
 
-  // ---- How long jobs take
+  // ---- Days from Created to Fully Invoiced: one bar per group, its steps add up to the whole job
+  var STEP_COL = ['#8FA9C1', '#3F678C', '#1F3F5F'];
+  function d1(x) { return (Math.round(x * 10) / 10).toFixed(1); }
+  // Rounds the steps to tenths so that they add up to the rounded whole (largest remainder).
+  function tenths(parts, whole) {
+    var t = Math.round(whole * 10), fl = parts.map(function (x) { return Math.floor(x * 10 + 1e-9); });
+    var left = t - fl.reduce(function (a, b) { return a + b; }, 0);
+    parts.map(function (x, i) { return [x * 10 - Math.floor(x * 10 + 1e-9), i]; }).sort(function (a, b) { return b[0] - a[0]; })
+      .forEach(function (r) { if (left > 0) { fl[r[1]]++; left--; } });
+    return fl.map(function (x) { return (x / 10).toFixed(1); });
+  }
   function steps(m) {
-    var late = m.steps.filter(function (s) { return s.goal && s.median != null && s.median > s.goal; });
-    var withGoal = m.steps.filter(function (s) { return s.goal && s.median != null; });
-    $('steps-say').textContent = late.length
-      ? late.map(function (s) { return s.label + ' is taking ' + s.median + ' days, over the ' + s.goal + '-day goal'; }).join('. ') + '.'
-      : withGoal.length ? 'Every step with a goal is within it.' : 'Not enough finished jobs yet to say.';
-    var mx = Math.max.apply(null, m.steps.map(function (s) { return Math.max(s.median || 0, s.goal || 0); }).concat([1])) * 1.1;
-    $('steps').innerHTML = '<div class="plot steps"><div class="rows">' + m.steps.map(function (s) {
-      var over = s.goal && s.median != null && s.median > s.goal;
-      var info = s.goal ? 'goal ' + s.goal + ' days' + (s.onTime == null ? '' : ', ' + Math.round(100 * s.onTime) + '% of jobs within it') : 'no goal set';
-      info += ' (' + num(s.n) + (s.n === 1 ? ' job)' : ' jobs)');
-      if (s.note) info += '. ' + s.note;
-      return '<div class="row"><div class="nm" title="' + esc(s.label) + '">' + esc(s.label) + '</div>' +
-        '<div class="track" data-tip="' + esc(s.label + ': typically ' + (s.median == null ? 'no jobs yet' : s.median + ' days') + (s.goal ? ', goal ' + s.goal + ' days' : '')) + '">' +
-        (s.median == null ? '' : '<div class="fill' + (over ? ' late' : '') + '" style="width:' + (100 * s.median / mx) + '%"></div>') +
-        (s.goal ? '<div class="goal" style="left:' + (100 * s.goal / mx) + '%"></div>' : '') + '</div>' +
-        '<div class="num"><b>' + (s.median == null ? '—' : s.median + (s.median === 1 ? ' day' : ' days')) + '</b><small>' + esc(info) + '</small></div></div>';
-    }).join('') + '</div></div>';
+    var T = m.timing || { groups: [], leftOut: {} }, g = T.groups;
+    var lo = Object.keys(T.leftOut || {}).map(function (k) { return num(T.leftOut[k]) + ' ' + k; });
+    $('steps-how').textContent = 'Jobs Fully Invoiced in the last ' + (T.days || 90) + ' days, in one set per SO Type and kind of work. Every step is measured on the same jobs, so the average days of the steps add up to the whole job. ' +
+      'A date earlier than the step before it counts as 0 days. Typical = the median job. % within = jobs that took no longer than the goal.' + (lo.length ? ' Left out: ' + lo.join(', ') + '.' : '');
+    if (!g.length) { $('steps-say').textContent = 'No jobs were Fully Invoiced in the last ' + (T.days || 90) + ' days with every date needed.'; $('steps').innerHTML = ''; return; }
+    var lead = g.filter(function (x) { return x.kind === 'install'; })[0] || g[0], lr = tenths(lead.steps.map(function (s) { return s.avg; }), lead.whole.avg);
+    var say = 'On average, “' + lead.label + '” jobs took ' + d1(lead.whole.avg) + ' days from Created to Fully Invoiced: ' +
+      lead.steps.map(function (s, i) { return lr[i] + ' ' + s.label; }).join(', ') + '.';
+    var slow = [];
+    g.forEach(function (x) { x.steps.forEach(function (s) { if (s.goal && s.avg > s.goal) slow.push(x.label + ': ' + s.label + ' (' + d1(s.avg) + ' days, goal ' + s.goal + ')'); }); });
+    if (slow.length) say += ' Over the goal on average: ' + slow.slice(0, 3).join('; ') + (slow.length > 3 ? '; and ' + (slow.length - 3) + ' more' : '') + '.';
+    $('steps-say').textContent = say;
+    var mx = Math.max.apply(null, g.map(function (x) { return Math.max(x.whole.avg, x.whole.goal || 0); }).concat([1])) * 1.05;
+    $('steps').innerHTML = '<div class="plot">' + g.map(function (x) {
+      var r = tenths(x.steps.map(function (s) { return s.avg; }), x.whole.avg), W = x.whole;
+      var bar = x.steps.map(function (s, i) {
+        return '<i style="width:' + (100 * s.avg / mx) + '%;background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '" data-tip="' +
+          esc(x.label + ', ' + s.label + ': ' + r[i] + ' days on average, typical ' + s.median + (s.goal ? ', goal ' + s.goal + ', ' + Math.round(100 * s.onTime) + '% within' : '')) + '"></i>';
+      }).join('') + (W.goal ? '<span class="goal" style="left:' + (100 * W.goal / mx) + '%" data-tip="' + esc('Goal for the whole job: ' + W.goal + ' days') + '"></span>' : '');
+      return '<div class="tg"><div class="tg-top"><div><b class="nm">' + esc(x.label) + '</b><span class="sub">' + num(x.n) + (x.n === 1 ? ' job' : ' jobs') + '</span></div>' +
+        '<div class="tot"><b>' + d1(W.avg) + ' days</b><span class="sub">typical ' + W.median + (W.goal ? ' · goal ' + W.goal + ', ' + Math.round(100 * W.onTime) + '% within' : '') + '</span></div></div>' +
+        '<div class="tg-bar">' + bar + '</div><ul class="tg-steps">' + x.steps.map(function (s, i) {
+          var late = s.goal && s.avg > s.goal;
+          return '<li><i style="background:' + STEP_COL[x.steps.length === 2 && i === 1 ? 2 : i] + '"></i>' + esc(s.label) + ' <b' + (late ? ' class="late"' : '') + '>' + r[i] + ' days</b>' +
+            '<span class="sub">typical ' + s.median + (s.goal ? ' · goal ' + s.goal + ', ' + Math.round(100 * s.onTime) + '% within' : ' · no goal') + '</span></li>';
+        }).join('') + '</ul>' +
+        (x.goBacks ? '<span class="sub">' + num(x.goBacks.n) + (x.goBacks.n === 1 ? ' job needed a go-back' : ' jobs needed a go-back') + (x.goBacks.avgDays ? ', adding ' + d1(x.goBacks.avgDays) + ' days on average after the work was first Done' : '') + '.</span>' : '') +
+        (x.note ? '<span class="sub">' + esc(x.note) + '</span>' : '') + '</div>';
+    }).join('') + '</div>';
   }
 
   // ---- Orders to chase
   var chaseState = { reason: null, all: false };
   function chase(m) {
     var c = m.chase;
-    $('chase-say').textContent = c.n ? num(c.n) + (c.n === 1 ? ' order' : ' orders') + ' worth ' + usd(c.usd) + ' as of ' + SNAP.asOf + '.' + (c.groups.length ? ' The biggest pile: ' + REASONS[c.groups.slice().sort(function (a, b) { return b.usd - a.usd; })[0].key].toLowerCase() + '.' : '')
+    $('chase-say').textContent = c.n ? num(c.n) + (c.n === 1 ? ' sales order' : ' sales orders') + ' with an SO Total of ' + usd(c.usd) + ' as of ' + SNAP.asOf + '.' + (c.groups.length ? ' The biggest group: ' + REASONS[c.groups.slice().sort(function (a, b) { return b.usd - a.usd; })[0].key].toLowerCase() + '.' : '')
       : 'Nothing overdue as of ' + SNAP.asOf + '.';
     if (!c.n) { $('chase').innerHTML = '<div class="empty">Nothing is waiting on anyone. Pick another store or team to check theirs.</div>'; return; }
     var rows = c.rows.filter(function (r) { return !chaseState.reason || r.reason === chaseState.reason; });
@@ -2328,12 +2890,12 @@ var SNAP = __SNAPSHOT_JSON__;
         return '<button class="chip" data-r="' + g.key + '" aria-pressed="' + (chaseState.reason === g.key) + '" title="' + esc(REASON_LONG[g.key] + ', ' + usd(g.usd)) + '">' +
           esc(REASONS[g.key]) + '<b>' + num(g.n) + '</b></button>';
       }).join('') + '</div>';
-    var table = '<table><thead><tr><th>Customer</th>' + (wide ? '<th class="hide-s">Store</th>' : '') + '<th class="hide-s">Sales rep</th><th>Why</th><th>Waiting</th><th class="r">Value</th></tr></thead><tbody>' +
+    var table = '<table class="cards"><thead><tr><th>Customer</th>' + (wide ? '<th class="hide-s">Store</th>' : '') + '<th class="hide-s">Sales Rep</th><th>Reason</th><th>Days waiting</th><th class="r">SO Total</th></tr></thead><tbody>' +
       shown.map(function (r) {
         return '<tr><td class="c"><b>' + to('customer', r.cid, esc(r.customer), 'Open ' + r.customer + ' in Striven') + '</b><span class="sub">' +
           to('order', r.id, 'SO ' + esc(r.so) + '<span class="ext" aria-hidden="true"> ↗</span>', 'Open sales order ' + r.so + ' in Striven') + '</span></td>' +
           (wide ? '<td class="hide-s">' + esc(r.store) + '</td>' : '') + '<td class="hide-s">' + esc(r.rep) + '</td>' +
-          '<td title="' + esc(REASON_LONG[r.reason]) + '">' + esc(REASONS[r.reason]) + '</td>' +
+          '<td class="why" title="' + esc(REASON_LONG[r.reason]) + '">' + esc(REASONS[r.reason]) + '</td>' +
           '<td class="days' + (r.days > 60 ? ' old' : '') + '">' + (r.days == null ? '—' : num(r.days) + ' days') + '</td>' +
           '<td class="r v"><div class="vbar"><i style="width:' + Math.max(2, 110 * r.usd / mx) + 'px"></i><span>' + usd(r.usd) + '</span></div></td></tr>';
       }).join('') + '</tbody></table>';
@@ -2360,7 +2922,8 @@ var SNAP = __SNAPSHOT_JSON__;
     $('title').innerHTML = esc(m.headline.title.replace(/\\.$/, '')) + '<span class="tone ' + tone + '" aria-hidden="true"></span>';
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
-    figures(m); trend(m); types(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    pipeState = { by: 'stage', cell: null, all: false };
+    figures(m); trend(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
   }
   var sel = $('view');
   sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
@@ -2369,21 +2932,32 @@ var SNAP = __SNAPSHOT_JSON__;
     render(sel.value);
     try { google.script.history.replace(null, { view: sel.value }); } catch (e) { /* not inside Apps Script */ }
   });
-  if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Click a customer or SO number to open it in Striven.';
+  if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Tap a customer or SO number to open it in Striven.';
   $('stamp').textContent = 'Updated ' + SNAP.updated + '. Version ' + SNAP.version + '.';
   render(sel.value);
 
-  // ---- One tooltip for every chart
+  // ---- One tooltip for every chart: follows the pointer, and opens on tap on phones and tablets
   var tip = $('tip');
-  document.addEventListener('mousemove', function (e) {
-    var t = e.target.closest ? e.target.closest('[data-tip]') : null;
-    if (!t) { tip.className = ''; return; }
+  function showTip(t, cx, cy) {
     tip.textContent = t.getAttribute('data-tip');
     tip.className = 'on';
-    var x = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8), y = e.clientY + 16;
-    if (y + tip.offsetHeight > window.innerHeight - 8) y = e.clientY - tip.offsetHeight - 12;
+    var x = Math.max(8, Math.min(cx + 14, window.innerWidth - tip.offsetWidth - 8)), y = cy + 16;
+    if (y + tip.offsetHeight > window.innerHeight - 8) y = cy - tip.offsetHeight - 12;
     tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  }
+  var touched = 0;
+  document.addEventListener('touchstart', function () { touched = Date.now(); }, { passive: true });
+  document.addEventListener('mousemove', function (e) {
+    if (Date.now() - touched < 800) return; // a tap also sends a mouse move: let the tap handler decide
+    var t = e.target.closest ? e.target.closest('[data-tip]') : null;
+    if (!t) { tip.className = ''; return; }
+    showTip(t, e.clientX, e.clientY);
   });
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest ? e.target.closest('[data-tip]') : null;
+    if (t) showTip(t, e.clientX, e.clientY); else tip.className = '';
+  });
+  window.addEventListener('scroll', function () { if (Date.now() - touched < 5000) tip.className = ''; }, { passive: true });
 })();
 </script>
 </body>
