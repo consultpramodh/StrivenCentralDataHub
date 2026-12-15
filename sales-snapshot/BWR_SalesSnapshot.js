@@ -1,0 +1,2208 @@
+/**
+ * Sales Snapshot — Classic Fireplace & BBQ Store
+ * ----------------------------------------------------------------------------
+ * Lives in the Striven Central Data Hub Apps Script project. Replaces the bi-weekly sales funnel report (v6.x).
+ *
+ * What it does
+ *   Every night it reads two Striven reports (sales orders, tasks) into the Hub (BWR_ORDERS, BWR_TASKS, BWR_JOB_TASKS).
+ *   The snapshot itself is a web page this script serves (doGet), built for the bi-weekly team meeting:
+ *     - a one-line verdict ("A slow two weeks at the showrooms.") and why, in plain words
+ *     - the key figures, each with its change, its normal range and a six-month trend
+ *     - a six-month column chart for any one of those figures, against its normal range
+ *     - what moved approved sales: quotes, win rate and job size, as a waterfall
+ *     - approved sales by store (or by rep for one store), this period against last
+ *     - how long jobs take against the goal
+ *     - work in hand: open quotes and sold-but-not-invoiced dollars, by stage
+ *     - orders to chase: how long each kind has waited, then the list, biggest first, filterable by reason
+ *   A picker at the top switches between Whole company, All showrooms, each store, Service and Online.
+ *   Nothing is written to the Hub but the data tabs above; no spreadsheet is created.
+ *   Every second Monday it emails a short version (verdict, figures, top orders to chase) with a link to the page.
+ *
+ * Publish the page (once)
+ *   Deploy > New deployment > type "Web app". Execute as: Me. Who has access: anyone in your Google Workspace domain.
+ *   Copy the web app link. The email links to it on its own; to be sure, also save it as Script Property BWR_SNAPSHOT_URL.
+ *   After pasting a new version of this file: Deploy > Manage deployments > edit > Version: New version.
+ *
+ * Entry points
+ *   bwrSetup()            Run once after pasting this file: triggers, removes old tabs, builds the snapshot data.
+ *   bwrSyncFromReports()  Daily trigger (1 AM). Reads the two reports, then rebuilds the snapshot.
+ *   bwrWeeklyCheck()      Weekly trigger (Monday 7 AM). Emails on the Mondays that close a two-week period.
+ *   bwrPreviewReport()    Emails the current report to you only.
+ *   bwrRefreshSnapshot()  Rebuilds the snapshot from the data already in the Hub. Safe any time.
+ *   bwrCheckStrivenLinks() Says whether SO numbers and customer names link to Striven, and why not.
+ *   bwrReportProbe()      Reads one row of each report and logs which columns were recognised.
+ *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
+ *   doGet()               Serves the page (used by the web app deployment).
+ *
+ * Script Properties
+ *   CLIENT_ID, CLIENT_SECRET                   (already set in the Hub)
+ *   Striven_SOStatus_ReportAPI                 report URL for sales orders (contains the report's access key)
+ *   Striven_TasksVsSO_ReportAPI                report URL for tasks (contains the report's access key)
+ *   BWR_RECIPIENTS                             comma-separated emails
+ *   BWR_SNAPSHOT_URL                           optional; the web app link used in the email
+ *   BWR_INSTALL_ORDER_TYPES                    optional; order types that always need an install (e.g. "Fireplace")
+ *   BWR_REP_STORES                             optional; replaces the built-in rep → store list (BWR.REP_STORES)
+ *
+ * Version 8.0 (2026-12-07) — the snapshot is a designed web page served by this script, instead of a Google Sheets tab.
+ * bwrSetup() removes the tabs v7.2 drew in the Hub ("Sales Snapshot", "BWR_SNAPSHOT_DATA") and forgets the separate
+ * spreadsheet v7.0/7.1 created (it logs that file's link so you can delete it).
+ *
+ * Version 8.1 (2026-12-07) — plainer numbers: every section opens with a sentence saying what it shows; "win rate" is
+ * replaced by "said yes, last 90 days" (customers, never over 100%); the approved-sales split is jobs approved × average job.
+ *
+ * Version 8.2 (2026-12-07) — "Quote → approved" leaves out orders approved the day they were written (sold on the spot);
+ * the page says how many there were. Before, they were over half the orders and made the typical time read 0 days.
+ *
+ * Version 8.3 (2026-12-08) — better charts: a six-month column chart with a measure picker; quotes per store as a dot
+ * against the normal band; "work in hand" (dollars at each stage, as of today); how long orders to chase have waited.
+ *
+ * Version 8.4 (2026-12-08) — customer names and SO numbers link to Striven in the page and the email. Set the link
+ * pattern once: Script Property BWR_STRIVEN_ORDER_LINK = the address of any sales order open in Striven, and
+ * BWR_STRIVEN_CUSTOMER_LINK = the address of any customer. Then run bwrRefreshSnapshot().
+ *
+ * Version 8.5 (2026-12-08) — quote options: quotes for one customer written within 14 days of each other count as one
+ * job. "Open quotes" (work in hand) and "Quote with no answer" leave out options whose customer approved another one,
+ * and count a set of open options once, at its biggest quote.
+ *
+ * Version 8.5.2 (2026-12-08) — Striven links built in (classicfireplace.striven.com); no Script Properties needed.
+ *
+ * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
+ */
+
+// Striven report API URLs. Leave these blank and set Script Properties with the same names instead: the URLs contain
+// the report's access key, and anyone who can read this script could read the reports. A Script Property wins.
+const Striven_SOStatus_ReportAPI = '';
+const Striven_TasksVsSO_ReportAPI = '';
+
+const BWR_VERSION = '8.5.2 · 2026-12-08';
+
+const BWR = {
+  TZ: 'America/Toronto',
+  API: 'https://api.striven.com',
+  PROPS: { clientId: 'CLIENT_ID', clientSecret: 'CLIENT_SECRET' },
+  SHEET_ID: '13OKw69We9tsIWzEQwNOl4aAHh11qrsICSOt781O2upU', // Striven Central Data Hub
+  PERIOD_DAYS: 14,
+  ANCHOR_PERIOD_END: '2026-12-13', // a Sunday; periods are 14-day blocks ending on Sundays aligned to this
+  FUNNEL_DAYS: 90,                 // close rate and "how long jobs take" look at the last 90 days
+  OPTION_DAYS: 14,                 // quotes for one customer written within 14 days of each other are options for one job
+  TREND_PERIODS: 13,               // two-week periods in the mini trends (13 = about 6 months)
+  MIN_QUOTES_FOR_RATE: 5,          // a 90-day win rate needs at least this many customers quoted
+  NORMAL_PERIODS: 6,               // "normal range" = the 6 two-week periods before this one...
+  NORMAL_MIN_PERIODS: 4,           // ...shown once there are at least 4 of them
+  MAX_ITEMS_PAGE: 200,             // orders listed under "Orders to chase" on the page (it shows 15, then "Show all")
+  MAX_ITEMS_EMAIL: 5,              // ...and in the email
+  MAX_BREAKDOWN: 12,               // stores / reps in the bar chart
+  STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
+  TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
+  INVOICE_STATUS: { NO: 167, PARTIAL: 168, FULL: 169 },
+  INSTALL_DONE_TEXT: /completely done/i,
+  TARGETS: { quoteToApproved: 14, approvedToInstalled: 21, installedToInvoiced: 3, quoteStale: 30, approvedNotInvoiced: 30 },
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG' },
+  // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
+  // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
+  // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
+  // own id; write {id} where the id goes to be exact. Leave blank for no links.
+  LINKS: { order: 'https://classicfireplace.striven.com/next/crm#/sales-orders/{id}', orderProp: 'BWR_STRIVEN_ORDER_LINK',
+    customer: 'https://classicfireplace.striven.com/CRM/AccountDashboard.aspx?AccountID={id}', customerProp: 'BWR_STRIVEN_CUSTOMER_LINK' },
+  SNAPSHOT: { oldProp: 'BWR_SNAPSHOT_SHEET_ID', urlProp: 'BWR_SNAPSHOT_URL', cacheKey: 'BWR_SNAP_', cacheSecs: 21600 },
+  // Tabs earlier versions wrote into the Hub; bwrSetup() deletes them (they only ever held generated output).
+  OLD_TABS: ['BWR_DASHBOARD', 'BWR_REPORT', 'BWR_EXCEPTIONS', 'Sales Snapshot', 'BWR_SNAPSHOT_DATA'],
+  OLD_TAB_PREFIX: 'BWR_DASH · ',
+  ONLINE_NAME: /online\s*order\s*#/i, // sales orders named "Online Order #1234" are web orders
+  ONLINE_STORE: 'Shopify',
+  SERVICE_STORES: ['Service'],         // reps in these stores are the Service team
+  // Which store each sales rep works at. Script Property BWR_REP_STORES, if set, replaces this list.
+  REP_STORES: 'Adam Stokes = Ajax; ' +
+    'Spencer Bambek = Newmarket; Doug Crann = Newmarket; ' +
+    'Babz Boehm = Rylander; Edward McLennon = Rylander; Terry Ryan = Rylander; Warren Jennings = Rylander; ' +
+    'Steve Trevor = Beaches; Colleen Trevor = Beaches; ' +
+    'Karen Genis = Whitby; Matthew McLean = Whitby; ' +
+    'Trevor Burke = Service; Karen Goldman = Service; Clara Lam = Service; ' +
+    'Jay Scott = Warehouse; Thang Tran = Warehouse; Pramodh Kumar = Warehouse',
+  DATASET_KEY: 'BWR_SALES_FUNNEL',
+};
+
+// Sheet columns. Some are no longer read; they stay so existing sheets keep their column positions.
+const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'CustomerId', 'Customer', 'Total',
+  'StatusId', 'Status', 'InvoiceStatusId', 'DateCreated', 'ApprovedDate', 'InvoicedDate', 'LastUpdated', 'IsChangeOrder', 'ParentId', 'StoreSource', 'DetailSyncedAt', 'NeedsDetail',
+  'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError'];
+const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
+  'DoneDateSource', 'DetailFails', 'DetailError'];
+
+/* =========================================================================
+ * Entry points
+ * ========================================================================= */
+
+function bwrSetup() {
+  const ss = SpreadsheetApp.openById(BWR.SHEET_ID);
+  bwrEnsureSheet_(ss, BWR.SHEETS.orders, BWR_ORDER_COLS);
+  bwrEnsureSheet_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS);
+  bwrEnsureSheet_(ss, BWR.SHEETS.state, ['Key', 'Value']);
+  bwrEnsureSheet_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS);
+  ScriptApp.getProjectTriggers()
+    .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit'].indexOf(t.getHandlerFunction()) >= 0)
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('bwrSyncFromReports').timeBased().everyDays(1).atHour(1).inTimezone(BWR.TZ).create();
+  ScriptApp.newTrigger('bwrWeeklyCheck').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(7).inTimezone(BWR.TZ).create();
+  const removed = bwrRemoveOldTabs_(ss);
+  Logger.log(removed.length ? 'Removed old tabs from the Hub: ' + removed.join(', ') : 'No old dashboard tabs to remove.');
+
+  // v7.0/7.1 kept the snapshot in a separate spreadsheet. Forget it (the file itself is left for you to delete).
+  const props = PropertiesService.getScriptProperties();
+  const oldId = props.getProperty(BWR.SNAPSHOT.oldProp);
+  if (oldId) {
+    props.deleteProperty(BWR.SNAPSHOT.oldProp);
+    Logger.log('The separate spreadsheet an earlier version created is no longer used; ' +
+      'delete it from Drive: https://docs.google.com/spreadsheets/d/' + oldId);
+  }
+
+  if (ss.getSheetByName(BWR.SHEETS.orders).getLastRow() > 1) {
+    bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null);
+    Logger.log(bwrSnapshotUrl_() ? 'Snapshot ready: ' + bwrSnapshotUrl_()
+      : 'Snapshot data ready. Now publish the page: Deploy > New deployment > Web app (see the top of this file).');
+  } else {
+    Logger.log('Setup done. Run bwrSyncFromReports() once by hand: it fills the data the snapshot is built from.');
+  }
+}
+
+/** Weekly trigger: emails on Mondays that close a 14-day period. */
+function bwrWeeklyCheck() {
+  const periodEnd = bwrAddDays_(bwrToday_(), -1); // yesterday, a Sunday
+  const diff = bwrDaysBetween_(BWR.ANCHOR_PERIOD_END, periodEnd);
+  if (((diff % BWR.PERIOD_DAYS) + BWR.PERIOD_DAYS) % BWR.PERIOD_DAYS !== 0) return;
+  bwrSendReport_(periodEnd, bwrRecipients_());
+}
+
+/** Builds the report for the most recent completed period and emails it to the person running it. */
+function bwrPreviewReport() {
+  bwrSendReport_(bwrLastPeriodEnd_(), [Session.getActiveUser().getEmail()], true);
+}
+
+/** Rebuilds the snapshot page from the data already in the Hub. Safe to run any time. */
+function bwrRefreshSnapshot() {
+  bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null);
+  Logger.log('Snapshot refreshed' + (bwrSnapshotUrl_() ? ': ' + bwrSnapshotUrl_() : '. Publish it as a web app to get its link.'));
+  bwrCheckStrivenLinks();
+}
+
+/** Logs whether the Striven links are set, and what one order's and one customer's link will look like. */
+function bwrCheckStrivenLinks() {
+  [['order', 'sales order', '12345'], ['customer', 'customer', '678']].forEach(k => {
+    const p = bwrLinkPattern_(k[0]), raw = PropertiesService.getScriptProperties().getProperty(BWR.LINKS[k[0] + 'Prop']) || BWR.LINKS[k[0]] || '';
+    Logger.log(p ? 'Striven ' + k[1] + ' links ON. Example for id ' + k[2] + ': ' + bwrLink_(p, k[2])
+      : raw ? 'Striven ' + k[1] + ' links OFF: "' + raw + '" is not an https link with the record number in it.'
+      : 'Striven ' + k[1] + ' links OFF: open any ' + k[1] + ' in Striven and paste its address into Script Property ' + BWR.LINKS[k[0] + 'Prop'] + '.');
+  });
+}
+/** Old name, kept so existing habits and links to it keep working. */
+function bwrRefreshDashboard() { bwrRefreshSnapshot(); }
+/** Kept so an on-edit trigger left over from v5.2 does nothing; bwrSetup() removes that trigger. */
+function bwrOnDashboardEdit() {}
+
+/** Checks the store set-up and writes nothing. */
+function bwrCheckStores() {
+  Logger.log('Script version: ' + BWR_VERSION);
+  const prop = PropertiesService.getScriptProperties().getProperty('BWR_REP_STORES');
+  Logger.log(prop ? 'Script Property BWR_REP_STORES REPLACES the built-in list: ' + prop : 'Using the built-in rep → store list (BWR.REP_STORES).');
+  const inputs = bwrLoadModelInputs_(SpreadsheetApp.openById(BWR.SHEET_ID));
+  const rows = bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts);
+  const end = bwrLastPeriodEnd_();
+  const cur = { from: bwrAddDays_(end, -(BWR.PERIOD_DAYS - 1)), to: end };
+  const byStore = {}, noStore = {};
+  rows.forEach(o => {
+    if (bwrIn_(o.DateCreated, cur)) byStore[o.Store] = (byStore[o.Store] || 0) + 1;
+    if (o.Store === 'Unassigned') noStore[o.Rep] = (noStore[o.Rep] || 0) + 1;
+  });
+  Logger.log('Orders created ' + bwrNice_(cur.from) + ' – ' + bwrNice_(cur.to) + ' by store: ' + JSON.stringify(byStore));
+  Logger.log('Sales reps with no store (all orders): ' + (Object.keys(noStore).length ? JSON.stringify(noStore) : 'none'));
+}
+
+/** Last day of the most recent completed 14-day period (a Sunday on or before yesterday). */
+function bwrLastPeriodEnd_() {
+  const yesterday = bwrAddDays_(bwrToday_(), -1);
+  const diff = bwrDaysBetween_(BWR.ANCHOR_PERIOD_END, yesterday);
+  const back = ((diff % BWR.PERIOD_DAYS) + BWR.PERIOD_DAYS) % BWR.PERIOD_DAYS;
+  return bwrAddDays_(yesterday, -back);
+}
+
+/* =========================================================================
+ * Striven token (used to read the reports)
+ * ========================================================================= */
+
+function BwrApi_(deadline) {
+  this.calls = 0;
+  this.token = null;
+  this.deadline = deadline || 0; // epoch ms; 0 = no limit
+  this.stats = { r429: 0, r5xx: 0 };
+}
+BwrApi_.prototype.checkTime_ = function () {
+  if (this.deadline && Date.now() > this.deadline) throw new Error('BWR_TIMEUP: the run took too long; nothing more was read.');
+};
+BwrApi_.prototype.sleep_ = function (ms) {
+  const left = this.deadline ? this.deadline - Date.now() : ms;
+  if (left <= 0) throw new Error('BWR_TIMEUP: the run took too long; nothing more was read.');
+  Utilities.sleep(Math.min(ms, left));
+};
+BwrApi_.prototype.auth_ = function () {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('BWR_STRIVEN_TOKEN');
+  if (cached) { this.token = cached; return; }
+  const p = PropertiesService.getScriptProperties();
+  const id = p.getProperty(BWR.PROPS.clientId), secret = p.getProperty(BWR.PROPS.clientSecret);
+  if (!id || !secret) throw new Error('Missing Script Properties ' + BWR.PROPS.clientId + ' / ' + BWR.PROPS.clientSecret);
+  const res = UrlFetchApp.fetch(BWR.API + '/accesstoken', {
+    method: 'post',
+    contentType: 'application/x-www-form-urlencoded',
+    headers: { Authorization: 'Basic ' + Utilities.base64Encode(id + ':' + secret) },
+    payload: 'grant_type=client_credentials&ClientId=' + encodeURIComponent(id),
+    muteHttpExceptions: true,
+  });
+  this.calls++;
+  if (res.getResponseCode() !== 200) throw new Error('Striven token error ' + res.getResponseCode() + ': ' + res.getContentText().slice(0, 300));
+  const body = JSON.parse(res.getContentText());
+  this.token = body.access_token;
+  cache.put('BWR_STRIVEN_TOKEN', this.token, Math.max(60, Math.min(21000, Number(body.expires_in || 3600) - 120)));
+};
+
+/* =========================================================================
+ * Hub sheet store (BWR_ORDERS, BWR_TASKS, BWR_STATE)
+ * ========================================================================= */
+
+function BwrStore_() {
+  this.ss = SpreadsheetApp.openById(BWR.SHEET_ID);
+  this.orders = bwrReadTable_(this.ss, BWR.SHEETS.orders, BWR_ORDER_COLS, 'SOId');
+  this.tasks = bwrReadTable_(this.ss, BWR.SHEETS.tasks, BWR_TASK_COLS, 'TaskId');
+  this.kv = bwrReadState_(this.ss);
+}
+BwrStore_.prototype.state = function (k) { return this.kv[k] || ''; };
+BwrStore_.prototype.setState = function (k, v) { this.kv[k] = v; };
+BwrStore_.prototype.order_ = function (id) {
+  const key = String(id);
+  if (!this.orders[key]) this.orders[key] = { SOId: key };
+  return this.orders[key];
+};
+BwrStore_.prototype.save = function () {
+  bwrWriteTable_(this.ss, BWR.SHEETS.orders, BWR_ORDER_COLS, this.orders);
+  bwrWriteTable_(this.ss, BWR.SHEETS.tasks, BWR_TASK_COLS, this.tasks);
+  const sh = this.ss.getSheetByName(BWR.SHEETS.state);
+  const rows = Object.keys(this.kv).map(k => [k, this.kv[k]]);
+  sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), 2).clearContent();
+  if (rows.length) {
+    const rng = sh.getRange(2, 1, rows.length, 2);
+    rng.setNumberFormat('@'); // plain text: stops Sheets turning "2026-06-23" into a date
+    rng.setValues(rows);
+  }
+};
+
+function bwrReadState_(ss) {
+  const kv = {};
+  const sh = ss.getSheetByName(BWR.SHEETS.state);
+  if (sh && sh.getLastRow() > 1) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(r => { if (r[0]) kv[r[0]] = bwrStateValue_(r[1]); });
+  }
+  return kv;
+}
+
+/* =========================================================================
+ * Numbers (pure functions: no sheet or API calls, so they can be tested anywhere)
+ * ========================================================================= */
+
+/**
+ * One row per order with everything the snapshot needs: its line of business (Segment: sales / service / online),
+ * store, and the day it was quoted, approved, installed and fully invoiced.
+ */
+function bwrPrepareRows_(orders, tasks, opts) {
+  opts = opts || {};
+  const installTypes = (opts.installOrderTypes || []).map(s => String(s).trim().toLowerCase()).filter(Boolean);
+  const repStores = opts.repStores || {};
+  const serviceStores = {};
+  BWR.SERVICE_STORES.forEach(n => { serviceStores[String(n).toLowerCase()] = true; });
+  const closed = [BWR.STATUS.CANCELED, BWR.STATUS.DECLINED, BWR.STATUS.LOST];
+  const openQuote = [BWR.STATUS.QUOTED, BWR.STATUS.PENDING];
+  const bySo = {};
+  tasks.forEach(t => { if (t.SOId) (bySo[t.SOId] = bySo[t.SOId] || []).push(t); });
+  const rows = orders
+    .filter(o => o.DateCreated && Number(o.StatusId) !== BWR.STATUS.INCOMPLETE && o.Number)
+    .map(o => {
+      const ts = bySo[o.SOId] || [];
+      const done = ts.filter(t => Number(t.StatusId) === BWR.TASK.DONE && t.DoneDate);
+      const full = done.filter(t => !t.InstallResult || BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
+      const partial = done.filter(t => t.InstallResult && !BWR.INSTALL_DONE_TEXT.test(t.InstallResult));
+      const open = ts.filter(t => [BWR.TASK.OPEN, BWR.TASK.ON_HOLD].indexOf(Number(t.StatusId)) >= 0);
+      const rep = String(o.Rep || '').trim() || 'Unassigned';
+      const online = BWR.ONLINE_NAME.test(String(o.Name || ''));
+      const store = online ? BWR.ONLINE_STORE : (o.StoreSource === 'REPORT' && o.Store) || repStores[rep.toLowerCase()] || 'Unassigned';
+      const statusId = Number(o.StatusId);
+      // A v3 fallback approved date is only trusted for orders created inside the data window.
+      const oldFallback = o.ApprovedSource === 'FALLBACK' && opts.scanStart && o.DateCreated < opts.scanStart;
+      return {
+        SOId: String(o.SOId), Number: String(o.Number), Customer: String(o.Customer || ''), CustomerId: String(o.CustomerId || ''),
+        Rep: rep, Store: store, Total: Number(o.Total || 0),
+        Segment: online ? 'online' : serviceStores[String(store).toLowerCase()] ? 'service' : 'sales',
+        DateCreated: o.DateCreated,
+        ApprovedDate: oldFallback ? '' : (o.ApprovedDate || ''),
+        ApprovedSource: o.ApprovedSource || '',
+        InvoicedDate: o.InvoicedDate || '',
+        InstalledDate: full.map(t => t.DoneDate).sort()[0] || '',
+        InstallScheduled: open.map(t => t.StartDate).filter(Boolean).sort()[0] || '',
+        InstallProblem: partial.length ? String(partial[partial.length - 1].InstallResult) : '',
+        NeedsInstall: ts.length > 0 || installTypes.indexOf(String(o.Type || '').trim().toLowerCase()) >= 0,
+        Closed: closed.indexOf(statusId) >= 0,
+        OpenQuote: openQuote.indexOf(statusId) >= 0,
+      };
+    });
+  bwrMarkOptions_(rows);
+  return rows;
+}
+
+/**
+ * Quote options. A customer often gets several quotes for one job (e.g. 4 fireplace options) and approves one; the
+ * others stay open in Striven. Quotes for one customer written within OPTION_DAYS of each other are one set.
+ * On every open quote: OptionChosen = another quote in its set was approved; OptionLead = it is the biggest open
+ * quote of a set nobody has approved yet (the one that stands for the set); Options = open quotes in its set.
+ */
+function bwrMarkOptions_(rows) {
+  const byCust = {};
+  rows.forEach(o => {
+    o.OptionChosen = false; o.OptionLead = true; o.Options = 1;
+    if (o.CustomerId) (byCust[o.CustomerId] = byCust[o.CustomerId] || []).push(o);
+  });
+  Object.keys(byCust).forEach(k => {
+    const list = byCust[k].sort((a, b) => a.DateCreated < b.DateCreated ? -1 : a.DateCreated > b.DateCreated ? 1 : 0);
+    const sets = [];
+    list.forEach(o => {
+      const last = sets.length ? sets[sets.length - 1] : null;
+      if (last && bwrDaysBetween_(last[last.length - 1].DateCreated, o.DateCreated) <= BWR.OPTION_DAYS) last.push(o);
+      else sets.push([o]);
+    });
+    sets.forEach(set => {
+      const open = set.filter(o => o.OpenQuote && !o.ApprovedDate);
+      if (!open.length) return;
+      const chosen = set.some(o => !!o.ApprovedDate);
+      const lead = open.reduce((a, b) => b.Total > a.Total || (b.Total === a.Total && b.SOId > a.SOId) ? b : a);
+      open.forEach(o => { o.OptionChosen = chosen; o.OptionLead = !chosen && o === lead; o.Options = open.length; });
+    });
+  });
+}
+
+function bwrIn_(d, r) { return !!d && d >= r.from && d <= r.to; }
+
+/** Orders created / approved / installed / fully invoiced in a date range: {n, usd} each. */
+function bwrActivity_(rows, r) {
+  const out = { created: { n: 0, usd: 0 }, approved: { n: 0, usd: 0 }, installed: { n: 0, usd: 0 }, invoiced: { n: 0, usd: 0 } };
+  rows.forEach(o => {
+    if (bwrIn_(o.DateCreated, r)) { out.created.n++; out.created.usd += o.Total; }
+    if (bwrIn_(o.ApprovedDate, r)) { out.approved.n++; out.approved.usd += o.Total; }
+    if (bwrIn_(o.InstalledDate, r)) { out.installed.n++; out.installed.usd += o.Total; }
+    if (bwrIn_(o.InvoicedDate, r)) { out.invoiced.n++; out.invoiced.usd += o.Total; }
+  });
+  return out;
+}
+
+/** Approved by `end`, still open (not cancelled / lost), and not fully invoiced by `end`. */
+function bwrBacklog_(rows, end) {
+  const out = { n: 0, usd: 0 };
+  rows.forEach(o => {
+    if (o.ApprovedDate && o.ApprovedDate <= end && !o.Closed && !(o.InvoicedDate && o.InvoicedDate <= end)) { out.n++; out.usd += o.Total; }
+  });
+  return out;
+}
+
+/** The steps in "How long jobs take". Days are measured on jobs that finished the step in the last 90 days. */
+const BWR_STEPS = {
+  sales: [
+    // Only orders that really waited as a quote: an order approved the day it was written was sold on the spot
+    // (BBQs off the floor, parts, supply-only), and dates the script made up (CREATED, FALLBACK) are left out too.
+    { label: 'Quote → approved', a: 'DateCreated', b: 'ApprovedDate', goal: BWR.TARGETS.quoteToApproved, quoteWait: true,
+      filter: o => ['CREATED', 'FALLBACK'].indexOf(o.ApprovedSource) < 0 && o.ApprovedDate > o.DateCreated },
+    { label: 'Approved → installed', a: 'ApprovedDate', b: 'InstalledDate', goal: BWR.TARGETS.approvedToInstalled },
+    { label: 'Installed → invoiced', a: 'InstalledDate', b: 'InvoicedDate', goal: BWR.TARGETS.installedToInvoiced },
+    { label: 'Quote → invoiced (whole job)', a: 'DateCreated', b: 'InvoicedDate', goal: null, filter: o => !!o.InstalledDate },
+  ],
+  service: [
+    { label: 'Order → invoiced', a: 'DateCreated', b: 'InvoicedDate', goal: null },
+    { label: 'Approved → invoiced', a: 'ApprovedDate', b: 'InvoicedDate', goal: BWR.TARGETS.approvedNotInvoiced },
+  ],
+};
+
+function bwrTiming_(rows, end, step) {
+  const win = { from: bwrAddDays_(end, -(BWR.FUNNEL_DAYS - 1)), to: end };
+  const d = rows.filter(o => o[step.a] && bwrIn_(o[step.b], win) && (!step.filter || step.filter(o)))
+    .map(o => Math.max(0, bwrDaysBetween_(o[step.a], o[step.b])));
+  return { n: d.length, median: bwrPct_(d, 0.5), onTime: step.goal && d.length ? d.filter(x => x <= step.goal).length / d.length : null };
+}
+
+/** The "Orders to chase" reasons, in priority order. Each order lands in at most one. */
+function bwrActionDefs_() {
+  const T = BWR.TARGETS;
+  return [
+    { key: 'installProblem', label: 'Install partly done, not finished', since: 'ApprovedDate', segs: ['sales'],
+      test: o => !!o.InstallProblem && !o.InstalledDate && !o.Closed },
+    { key: 'installedNotInvoiced', label: 'Installed, not invoiced after ' + T.installedToInvoiced + ' days', since: 'InstalledDate', segs: ['sales'],
+      test: (o, age) => !!o.InstalledDate && !o.InvoicedDate && age(o.InstalledDate) > T.installedToInvoiced },
+    { key: 'approvedNoInstall', label: 'Approved over ' + T.approvedToInstalled + ' days ago, no install booked', since: 'ApprovedDate', segs: ['sales'],
+      test: (o, age) => !!o.ApprovedDate && !o.Closed && o.NeedsInstall && !o.InstalledDate && !o.InstallScheduled && !o.InstallProblem &&
+        age(o.ApprovedDate) > T.approvedToInstalled },
+    { key: 'approvedNotInvoiced', label: 'Approved over ' + T.approvedNotInvoiced + ' days ago, not invoiced', since: 'ApprovedDate', segs: ['service', 'online'],
+      test: (o, age) => !!o.ApprovedDate && !o.InvoicedDate && !o.Closed && age(o.ApprovedDate) > T.approvedNotInvoiced },
+    { key: 'staleQuote', label: 'Quote open over ' + T.quoteStale + ' days, no answer yet', since: 'DateCreated', segs: ['sales', 'service'],
+      test: (o, age) => o.OpenQuote && o.OptionLead && age(o.DateCreated) > T.quoteStale && age(o.DateCreated) <= BWR.FUNNEL_DAYS },
+  ];
+}
+
+/** {SOId: def} for every order to chase as of asOf. */
+function bwrActionMap_(rows, asOf) {
+  const defs = bwrActionDefs_();
+  const age = d => bwrDaysBetween_(d, asOf);
+  const map = {};
+  rows.forEach(o => {
+    for (let i = 0; i < defs.length; i++) {
+      if (defs[i].segs.indexOf(o.Segment) >= 0 && defs[i].test(o, age)) { map[o.SOId] = defs[i]; return; }
+    }
+  });
+  return map;
+}
+
+/** Two-week periods for the trend, oldest first. Always includes this period and the one before. */
+function bwrTrendPeriods_(end, dataFrom) {
+  const out = [];
+  for (let i = BWR.TREND_PERIODS - 1; i >= 0; i--) {
+    const to = bwrAddDays_(end, -i * BWR.PERIOD_DAYS), from = bwrAddDays_(to, -(BWR.PERIOD_DAYS - 1));
+    if (from >= dataFrom || i <= 1) out.push({ from: from, to: to });
+  }
+  return out;
+}
+
+/**
+ * The whole snapshot: one model per view (see bwrBuildView_).
+ * inputs: from bwrLoadModelInputs_. opts: { asOf: day the "to chase" list is worked out for (default today),
+ * maxItems: orders listed under "to chase", only: build just this view }.
+ * Returns { views: [names], models: {name: model}, cur, prev, asOf }.
+ */
+function bwrBuildSnapshot_(inputs, periodEnd, opts) {
+  opts = opts || {};
+  const all = bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts);
+  const dataFrom = inputs.opts.scanStart || bwrAddDays_(periodEnd, -365);
+  const periods = bwrTrendPeriods_(periodEnd, dataFrom);
+  const asOf = opts.asOf || bwrToday_();
+  const cur = periods[periods.length - 1];
+  const lastYear = { from: bwrAddDays_(cur.from, -364), to: bwrAddDays_(cur.to, -364) }; // 52 weeks back: same weekdays
+  const ctx = { periods: periods, cur: cur, prev: periods[periods.length - 2], asOf: asOf, lastYear: lastYear.from >= dataFrom ? lastYear : null,
+    actions: bwrActionMap_(all, asOf), maxItems: opts.maxItems || BWR.MAX_ITEMS_PAGE };
+  const views = bwrViews_(all);
+  const models = {};
+  views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
+  return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods };
+}
+
+/** The views in the picker: Whole company, All showrooms, each store, Service, Online. */
+function bwrViews_(all) {
+  const sales = all.filter(o => o.Segment === 'sales');
+  const service = all.filter(o => o.Segment === 'service');
+  const online = all.filter(o => o.Segment === 'online');
+  const stores = {};
+  sales.forEach(o => { stores[o.Store] = true; });
+  const views = [
+    { name: 'Whole company', kind: 'whole', rows: all, quoteRows: sales, wide: true,
+      breakdown: { title: 'by store', key: 'Store', rows: all } },
+    { name: 'All showrooms', kind: 'sales', rows: sales, quoteRows: sales, wide: true,
+      breakdown: { title: 'by store', key: 'Store', rows: sales } },
+  ];
+  Object.keys(stores).sort((a, b) => (a === 'Unassigned') - (b === 'Unassigned') || a.localeCompare(b)).forEach(st => {
+    const rows = sales.filter(o => o.Store === st);
+    views.push({ name: st, kind: 'sales', rows: rows, quoteRows: rows, others: sales.filter(o => o.Store !== st),
+      breakdown: { title: 'by sales rep', key: 'Rep', rows: rows } });
+  });
+  if (service.length) views.push({ name: 'Service', kind: 'service', rows: service, quoteRows: service,
+    breakdown: { title: 'by service rep', key: 'Rep', rows: service } });
+  if (online.length) views.push({ name: 'Online (' + BWR.ONLINE_STORE + ')', kind: 'online', rows: online, quoteRows: online, breakdown: null });
+  return views;
+}
+
+/**
+ * One view, as a model both the page and the email draw from:
+ *   { name, title, lines: [3 headline sentences],
+ *     tiles:  [{label, value, change, normal, spark: [numbers or null]}]   "At a glance" cards
+ *     bridgeTitle, bridge: [{label, value, detail}]                         "Why approved $ changed" cards
+ *     breakTitle, breakdown: [{name, cur, prev}]                            approved $ by store / rep
+ *     steps: [{label, chartLabel, median, goal, n, onTime}]                 how long jobs take
+ *     chaseTitle, chase: [{customer, usd, days, so, rep, store, reason}], chaseGroups: [{label, n, usd}] }
+ */
+
+/**
+ * One view as a plain object the web page and the email both draw from (money in dollars, no formatting):
+ *   name, kind, headline: {title, text, slow}, figNote,
+ *   figures: [{key, label, f ('n' | 'pct' | 'usd'), value, prev, lastYear, series, lo, hi, dir}],
+ *   bridge: {start, end, jobs: {now, before, effect}, size: {now, before, effect}} or null, bridgeNote,
+ *   breakdown: {by, rows: [{name, cur, prev, quotes, lo, hi, dir}]} or null,
+ *   others: {n, prev, lo, hi, dir} or null       (a single store: how the other showrooms did)
+ *   steps: [{label, median, goal, n, onTime}],
+ *   chase: {n, usd, groups: [{key, label, n, usd}], rows: [{customer, usd, days, so, rep, store, reason}]}
+ *
+ * The page keeps two things apart:
+ *   - quotes and "customers who said yes" are about the showrooms (service and online orders do not start as quotes);
+ *   - jobs approved, average job and approved sales are about everything in the view, and
+ *     approved sales = jobs approved × average job, which is what "What changed approved sales" splits.
+ */
+function bwrBuildView_(v, ctx) {
+  const L = ctx.periods.length - 1;
+  const cur = ctx.cur, prev = ctx.prev;
+  const usd = bwrUsd_, num = n => Math.round(n).toLocaleString('en-CA');
+  const fmtRange = (nr, f) => !nr ? '' : f === 'pct' ? Math.round(100 * nr.lo) + '–' + Math.round(100 * nr.hi) + '%'
+    : f === 'usd' ? usd(nr.lo) + '–' + usd(nr.hi) : num(nr.lo) + '–' + num(nr.hi);
+  const ok = x => x !== null && x !== undefined && isFinite(x);
+  const quoted = v.kind === 'whole' || v.kind === 'sales';
+  const what = v.kind === 'service' ? 'service orders' : v.kind === 'online' ? 'online orders' : 'quotes';
+
+  // Numbers per two-week period (st[L] = this period, st[L - 1] = last period), and the same two weeks last year.
+  const statsFor = r => ({ m: bwrActivity_(v.rows, r), q: bwrActivity_(v.quoteRows, r),
+    other: v.others ? bwrActivity_(v.others, r) : null });
+  const st = ctx.periods.map(statsFor);
+  const ly = ctx.lastYear ? statsFor(ctx.lastYear) : null;
+  const S = st[L], Sp = st[L - 1];
+  const closeSeries = quoted ? ctx.periods.map(p => bwrCloseRate_(v.quoteRows, p.to).rate) : null;
+
+  // ---- Key figures
+  const K = {
+    quotes: { label: v.kind === 'service' ? 'Service orders' : v.kind === 'online' ? 'Online orders' : 'Quotes written', f: 'n', val: s => s.q.created.n },
+    yes: { label: 'Said yes, last 90 days', f: 'pct', series: closeSeries },
+    jobs: { label: 'Jobs approved', f: 'n', val: s => s.m.approved.n },
+    avg: { label: 'Average job', f: 'usd', val: s => s.m.approved.n ? s.m.approved.usd / s.m.approved.n : null },
+    approved: { label: 'Approved sales', f: 'usd', val: s => s.m.approved.usd },
+    invoiced: { label: 'Fully invoiced', f: 'usd', val: s => s.m.invoiced.usd },
+    sales: { label: 'Online sales', f: 'usd', val: s => s.m.created.usd },
+    avgOrder: { label: 'Average online order', f: 'usd', val: s => s.m.created.n ? s.m.created.usd / s.m.created.n : null },
+  };
+  const kpis = { whole: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'], sales: ['quotes', 'yes', 'jobs', 'avg', 'approved', 'invoiced'],
+    service: ['quotes', 'jobs', 'avg', 'approved', 'invoiced'], online: ['quotes', 'sales', 'avgOrder', 'invoiced'] }[v.kind];
+  const figures = kpis.map(k => {
+    const d = K[k], series = (d.series || st.map(d.val)).map(x => ok(x) ? x : null), nr = bwrNormal_(series, L, d.f);
+    return { key: k, label: d.label, f: d.f, value: series[L], prev: series[L - 1],
+      lastYear: !d.series && ly && ok(d.val(ly)) ? d.val(ly) : null, series: series,
+      lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(series[L], nr) };
+  });
+
+  // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
+  const qs = st.map(s => s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
+  const where = v.kind === 'whole' || v.wide ? 'at the showrooms' : v.kind === 'service' ? 'for Service' : v.kind === 'online' ? 'online' : 'at ' + v.name;
+
+  // ---- What changed approved sales: jobs approved × average job, split so the two parts add up exactly
+  const m1 = S.m.approved, m0 = Sp.m.approved;
+  let bridge = null, bridgeNote = '';
+  if (v.kind === 'online') {
+    bridgeNote = 'Online orders are paid when placed, so there is nothing to split.';
+  } else if (m1.n && m0.n) {
+    const a1 = m1.usd / m1.n, a0 = m0.usd / m0.n;
+    bridge = { start: m0.usd, end: m1.usd,
+      jobs: { now: m1.n, before: m0.n, effect: (m1.n - m0.n) * (a0 + a1) / 2 },
+      size: { now: a1, before: a0, effect: (a1 - a0) * (m0.n + m1.n) / 2 } };
+  } else {
+    bridgeNote = 'No jobs were approved in one of the two periods, so there is nothing to split.';
+  }
+
+  // ---- By store / rep
+  const b = v.breakdown;
+  let breakdown = null;
+  if (b) {
+    const keys = {};
+    b.rows.forEach(o => { (keys[o[b.key]] = keys[o[b.key]] || []).push(o); });
+    const rows = Object.keys(keys).map(k => {
+      const rs = keys[k], a = bwrActivity_(rs, cur), p = bwrActivity_(rs, prev);
+      const cs = bwrCountsByPeriod_(rs, ctx.periods), nr = bwrNormal_(cs, L, 'n');
+      return { name: k, cur: a.approved.usd, prev: p.approved.usd, quotes: a.created.n, quotesPrev: p.created.n,
+        lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
+    }).filter(x => x.quotes + x.quotesPrev + x.cur + x.prev > 0).sort((x, y) => (y.cur - x.cur) || (y.quotes - x.quotes));
+    breakdown = { by: b.title, rows: rows.slice(0, BWR.MAX_BREAKDOWN) };
+  }
+  let others = null;
+  if (v.others) {
+    const os = st.map(s => s.other.created.n), oNr = bwrNormal_(os, L, 'n');
+    others = { n: os[L], prev: os[L - 1], lo: oNr ? oNr.lo : null, hi: oNr ? oNr.hi : null, dir: bwrVsNormal_(os[L], oNr) };
+  }
+
+  // ---- How long jobs take
+  const stepList = v.kind === 'service' || v.kind === 'online' ? BWR_STEPS.service.map(s => [s, v.rows])
+    : BWR_STEPS.sales.map(s => [s, v.quoteRows]).concat(v.kind === 'whole'
+      ? [[Object.assign({}, BWR_STEPS.service[1], { label: 'Service: approved → invoiced' }), v.rows.filter(o => o.Segment === 'service')]] : []);
+  const steps = stepList.map(([s, rows]) => {
+    const t = bwrTiming_(rows, cur.to, s);
+    let note = '';
+    if (s.quoteWait) {
+      const win = { from: bwrAddDays_(cur.to, -(BWR.FUNNEL_DAYS - 1)), to: cur.to };
+      const spot = rows.filter(o => bwrIn_(o.ApprovedDate, win) && o.ApprovedDate === o.DateCreated).length;
+      if (spot) note = 'Leaves out ' + num(spot) + ' orders approved the day they were written (sold on the spot).';
+    }
+    return { label: s.label, median: t.n ? t.median : null, goal: s.goal || null, n: t.n, onTime: t.onTime, note: note };
+  });
+
+  // ---- Orders to chase
+  const chaseRows = v.rows.filter(o => ctx.actions[o.SOId]).sort((a, c) => c.Total - a.Total);
+  const chaseUsd = chaseRows.reduce((s, o) => s + o.Total, 0);
+  const groups = bwrActionDefs_().map(d => {
+    const list = chaseRows.filter(o => ctx.actions[o.SOId].key === d.key);
+    return { key: d.key, label: d.label, n: list.length, usd: list.reduce((s, o) => s + o.Total, 0) };
+  }).filter(g => g.n);
+  const chase = { n: chaseRows.length, usd: chaseUsd, groups: groups,
+    rows: chaseRows.slice(0, ctx.maxItems).map(o => {
+      const d = ctx.actions[o.SOId], since = o[d.since];
+      return { customer: o.Customer || '(no name)', usd: o.Total, days: since ? bwrDaysBetween_(since, ctx.asOf) : null,
+        so: o.Number, id: o.SOId, cid: o.CustomerId || '', rep: o.Rep, store: o.Store, reason: d.key };
+    }) };
+
+  // ---- How old the orders to chase are: $ per reason and age band (every order, not only the ones listed)
+  const AGE = [30, 60, 90]; // bands: under 30, 30–59, 60–89, 90 days or more
+  const aging = groups.map(g => {
+    const usdBy = [0, 0, 0, 0], nBy = [0, 0, 0, 0];
+    chaseRows.filter(o => ctx.actions[o.SOId].key === g.key).forEach(o => {
+      const since = o[ctx.actions[o.SOId].since], days = since ? bwrDaysBetween_(since, ctx.asOf) : 0;
+      const k = days < AGE[0] ? 0 : days < AGE[1] ? 1 : days < AGE[2] ? 2 : 3;
+      usdBy[k] += o.Total; nBy[k]++;
+    });
+    return { key: g.key, usd: usdBy, n: nBy };
+  });
+
+  // ---- Work in hand today: money sitting at each step of the job, as of asOf
+  let pipeline = null;
+  if (v.kind !== 'online') {
+    const recent = bwrAddDays_(ctx.asOf, -(BWR.FUNNEL_DAYS - 1));
+    const stage = (label, test) => { const l = v.rows.filter(test); return { label: label, n: l.length, usd: l.reduce((s, o) => s + o.Total, 0) }; };
+    // Open quotes: one per job, at its biggest option; options left open after the customer chose another are dropped.
+    const openQ = v.rows.filter(o => o.OpenQuote && !o.ApprovedDate && o.DateCreated >= recent);
+    const leads = openQ.filter(o => o.OptionLead);
+    const sold = o => !!o.ApprovedDate && o.ApprovedDate <= ctx.asOf && !o.Closed && !o.InvoicedDate;
+    pipeline = [
+      { label: 'Open quotes', n: leads.length, usd: leads.reduce((s, o) => s + o.Total, 0), quotes: openQ.length,
+        chosen: openQ.filter(o => o.OptionChosen).length, extra: openQ.filter(o => !o.OptionChosen && !o.OptionLead).length },
+      stage('Sold, install to do', o => sold(o) && o.NeedsInstall && !o.InstalledDate),
+      stage('Installed, to invoice', o => sold(o) && !!o.InstalledDate),
+      stage('Sold, no install, to invoice', o => sold(o) && !o.NeedsInstall && !o.InstalledDate),
+    ];
+  }
+
+  // ---- Headline: the verdict, then two short sentences
+  let title;
+  if (qDir === null) title = 'The last two weeks ' + where + '.';
+  else title = (qDir < 0 ? 'A slow two weeks ' : qDir > 0 ? 'A busy two weeks ' : 'A normal two weeks ') + where + '.';
+  let text = num(qs[L]) + ' ' + what + ' came in';
+  text += qNr ? (qDir < 0 ? ', fewer than the usual ' : qDir > 0 ? ', more than the usual ' : ', about the usual ') + fmtRange(qNr, 'n') + '.'
+    : ' (' + num(qs[L - 1]) + ' the two weeks before).';
+  const a = v.kind === 'online' ? S.m.created.usd : m1.usd, c = v.kind === 'online' ? Sp.m.created.usd : m0.usd;
+  const subj = v.kind === 'online' ? 'Online sales' : 'Approved sales';
+  const still = qDir !== null && ((qDir < 0 && a > c) || (qDir > 0 && a < c)) ? ' still ' : ' ';
+  if (!c) text += ' ' + subj + ' came to ' + usd(a) + '.';
+  else if (Math.round(a) === Math.round(c)) text += ' ' + subj + ' held at ' + usd(a) + '.';
+  else text += ' ' + subj + still + (a > c ? 'rose ' : 'fell ') + Math.round(100 * Math.abs(a - c) / c) + '%, to ' + usd(a) + '.';
+
+  return {
+    name: v.name, kind: v.kind,
+    headline: { title: title, text: text, slow: qDir },
+    figNote: v.kind === 'whole' ? 'Quotes and "said yes" count the showrooms only, because service and online orders do not start as quotes. ' +
+      'Jobs, sales and invoices count everything.' : '',
+    figures: figures, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, steps: steps, chase: chase,
+    aging: aging, pipeline: pipeline,
+  };
+}
+
+/**
+ * Close rate on the day `end`: customers quoted in the 90 days up to then, and how many approved at least one quote.
+ * A customer with several quotes (options for one job) counts once. rate is null under MIN_QUOTES_FOR_RATE customers.
+ */
+function bwrCloseRate_(rows, end) {
+  const win = { from: bwrAddDays_(end, -(BWR.FUNNEL_DAYS - 1)), to: end };
+  const cust = {};
+  rows.forEach(o => {
+    if (!bwrIn_(o.DateCreated, win)) return;
+    const k = o.CustomerId || ('so' + o.SOId);
+    cust[k] = cust[k] || (!!o.ApprovedDate && o.ApprovedDate <= end);
+  });
+  const keys = Object.keys(cust);
+  const yes = keys.filter(k => cust[k]).length;
+  return { quoted: keys.length, approved: yes, rate: keys.length >= BWR.MIN_QUOTES_FOR_RATE ? yes / keys.length : null };
+}
+
+
+/**
+ * Normal range from the NORMAL_PERIODS values before index L: average ± the usual swing (at least ±10%), rounded the way
+ * the page shows it (f: 'n', 'pct' or 'usd'), so a value is never shown as "below" a range that seems to include it.
+ * null if too little history.
+ */
+function bwrNormal_(series, L, f) {
+  const hist = series.slice(Math.max(0, L - BWR.NORMAL_PERIODS), L).filter(x => x !== null && x !== undefined && isFinite(x));
+  if (hist.length < BWR.NORMAL_MIN_PERIODS) return null;
+  const mean = hist.reduce((s, x) => s + x, 0) / hist.length;
+  const sd = Math.sqrt(hist.reduce((s, x) => s + (x - mean) * (x - mean), 0) / hist.length);
+  const half = Math.max(sd, 0.1 * mean);
+  return { lo: bwrRoundLike_(Math.max(0, mean - half), f), hi: bwrRoundLike_(mean + half, f), mean: mean, f: f };
+}
+/** -1 below the normal range, 0 inside, 1 above; null when there is no range. Compares the value as shown. */
+function bwrVsNormal_(x, nr) {
+  if (x === null || x === undefined || !nr) return null;
+  const v = bwrRoundLike_(x, nr.f);
+  return v < nr.lo ? -1 : v > nr.hi ? 1 : 0;
+}
+/** Rounds like the page shows: counts to whole numbers, rates to whole percents, dollars to 3 significant digits. */
+function bwrRoundLike_(x, f) {
+  if (f === 'pct') return Math.round(100 * x) / 100;
+  if (f === 'usd') { if (x < 1000) return Math.round(x); const p = Math.pow(10, Math.floor(Math.log10(x)) - 2); return Math.round(x / p) * p; }
+  return Math.round(x);
+}
+/** Orders created in each of the (back-to-back, 14-day) periods. */
+function bwrCountsByPeriod_(rows, periods) {
+  const out = periods.map(() => 0), first = periods[0].from, last = periods[periods.length - 1].to;
+  rows.forEach(o => {
+    if (o.DateCreated < first || o.DateCreated > last) return;
+    out[Math.floor(bwrDaysBetween_(first, o.DateCreated) / BWR.PERIOD_DAYS)]++;
+  });
+  return out;
+}
+
+/* =========================================================================
+ * Formatting helpers
+ * ========================================================================= */
+
+/** $1,234,567 -> "$1.23M", $439,287 -> "$439K", $45,200 -> "$45.2K", $812 -> "$812". */
+function bwrUsd_(v) {
+  const a = Math.abs(v || 0), sign = v < 0 ? '-' : '';
+  if (a >= 1e6) return sign + '$' + (a / 1e6).toFixed(2) + 'M';
+  if (a >= 1e5) return sign + '$' + Math.round(a / 1e3) + 'K';
+  if (a >= 1e3) return sign + '$' + (a / 1e3).toFixed(1) + 'K';
+  return sign + '$' + Math.round(a);
+}
+
+/** "▲ 12%", "▼ 4%", "▲ 3 pts", "same", "new", "—". neutral: △ / ▽ (shown without colour). */
+function bwrChange_(cur, prev, f, neutral) {
+  if (cur === null || cur === undefined || prev === null || prev === undefined) return '—';
+  const up = neutral ? '△ ' : '▲ ', down = neutral ? '▽ ' : '▼ ';
+  if (f === 'pct') {
+    const pts = Math.round(100 * cur) - Math.round(100 * prev);
+    return pts > 0 ? up + pts + ' pts' : pts < 0 ? down + (-pts) + ' pts' : 'same';
+  }
+  if (!prev) return cur ? 'new' : '—';
+  const p = Math.round(100 * (cur - prev) / prev);
+  if (p > 999) return up + '999%+';
+  return p > 0 ? up + p + '%' : p < 0 ? down + (-p) + '%' : 'same';
+}
+
+/** "Nov 30 – Dec 13, 2026" / "Dec 1 – 14, 2026". */
+function bwrRangeText_(r) {
+  const md = d => bwrNice_(d).replace(/, \d{4}$/, '');
+  return (r.from.slice(0, 7) === r.to.slice(0, 7) ? md(r.from) + ' – ' + (+r.to.slice(8, 10)) : md(r.from) + ' – ' + md(r.to)) +
+    ', ' + r.to.slice(0, 4);
+}
+
+
+/**
+ * Link pattern for a Striven record: "https://…{id}…", or '' when none is set. Accepts a link pasted straight from the
+ * address bar: the last number in it (the record's id) becomes {id}. Only https links are used.
+ */
+function bwrLinkPattern_(kind) {
+  let v = '';
+  try { v = PropertiesService.getScriptProperties().getProperty(BWR.LINKS[kind + 'Prop']) || ''; } catch (e) { v = ''; }
+  v = String(v || BWR.LINKS[kind] || '').trim();
+  if (!/^https:\/\/[^\s"<>]+$/i.test(v)) return '';
+  if (v.indexOf('{id}') >= 0) return v;
+  const m = v.match(/^(.*\D)(\d+)(\D*)$/);
+  return m ? m[1] + '{id}' + m[3] : '';
+}
+
+/** A Striven link for one record, or '' (no pattern or no id). */
+function bwrLink_(pattern, id) {
+  return pattern && id ? pattern.replace('{id}', encodeURIComponent(String(id))) : '';
+}
+
+/* =========================================================================
+ * The web page
+ *
+ * doGet() serves BWR_PAGE_HTML (at the end of this file) with every view's numbers inside it, so switching views
+ * is instant. The numbers are built once a night (bwrRefreshSnapshot_) and kept in the script cache for 6 hours;
+ * after that the first visitor's page builds them again (a few seconds).
+ * ========================================================================= */
+
+function doGet(e) {
+  const snap = bwrSnapshotData_(false);
+  const want = e && e.parameter && e.parameter.view;
+  snap.start = snap.views.indexOf(want) >= 0 ? want : snap.views[0];
+  // Read the Striven link patterns on every visit, so setting them works at once (the numbers may be cached for hours).
+  snap.links = { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') };
+  const json = JSON.stringify(snap).replace(/</g, '\\u003c');
+  const html = BWR_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => json); // a function: "$" in the data must stay as it is
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('Sales Snapshot | Classic Fireplace & BBQ Store')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/** Rebuilds the snapshot numbers and stores them for the page. Called every night and before each email. */
+function bwrRefreshSnapshot_(periodEnd, inputs) {
+  return bwrSnapshotData_(true, periodEnd, inputs);
+}
+
+/** The page's numbers: from the cache, or built now (and cached) when force is set or the cache is empty. */
+function bwrSnapshotData_(force, periodEnd, inputs) {
+  const cache = CacheService.getScriptCache(), K = BWR.SNAPSHOT.cacheKey;
+  if (!force) {
+    const n = Number(cache.get(K + 'N') || 0);
+    if (n) {
+      const keys = [];
+      for (let i = 0; i < n; i++) keys.push(K + i);
+      const got = cache.getAll(keys);
+      if (keys.every(k => got[k] !== undefined && got[k] !== null)) {
+        try { return JSON.parse(keys.map(k => got[k]).join('')); } catch (e) { /* rebuild below */ }
+      }
+    }
+  }
+  inputs = inputs || bwrLoadModelInputs_(SpreadsheetApp.openById(BWR.SHEET_ID));
+  const s = bwrBuildSnapshot_(inputs, periodEnd || bwrLastPeriodEnd_());
+  const snap = {
+    version: BWR_VERSION, updated: bwrNice_(bwrToday_()) + ' at ' + bwrNowStamp_().slice(11),
+    asOf: bwrNice_(s.asOf), cur: bwrRangeText_(s.cur), prev: bwrRangeText_(s.prev),
+    periods: s.periods.map(bwrRangeText_), targets: BWR.TARGETS, views: s.views, models: s.models,
+    links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
+  };
+  // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
+  // every character takes 3 bytes).
+  const json = JSON.stringify(snap), parts = {};
+  let n = 0;
+  for (let i = 0; i < json.length; i += 30000) parts[K + (n++)] = json.slice(i, i + 30000);
+  try {
+    cache.putAll(parts, BWR.SNAPSHOT.cacheSecs);
+    cache.put(K + 'N', String(n), BWR.SNAPSHOT.cacheSecs);
+  } catch (e) { Logger.log('Snapshot not cached (' + e + '); the page will build it on each visit.'); }
+  return snap;
+}
+
+/** The page's link: Script Property BWR_SNAPSHOT_URL, else this project's web app link, else ''. */
+function bwrSnapshotUrl_() {
+  const prop = PropertiesService.getScriptProperties().getProperty(BWR.SNAPSHOT.urlProp);
+  if (prop) return prop;
+  try { return ScriptApp.getService().getUrl() || ''; } catch (e) { return ''; }
+}
+
+/** Deletes the tabs older versions wrote into the Hub (generated output only). Returns their names. */
+function bwrRemoveOldTabs_(ss) {
+  const names = [];
+  ss.getSheets().forEach(sh => {
+    const n = sh.getName();
+    if (BWR.OLD_TABS.indexOf(n) >= 0 || n.indexOf(BWR.OLD_TAB_PREFIX) === 0) { names.push(n); ss.deleteSheet(sh); }
+  });
+  return names;
+}
+
+/** Reads everything the snapshot needs from the Hub sheet once: {orders, tasks, opts}. */
+function bwrLoadModelInputs_(ss) {
+  const orders = Object.values(bwrReadTable_(ss, BWR.SHEETS.orders, BWR_ORDER_COLS, 'SOId'));
+  const tasks = Object.values(bwrReadTable_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS, 'TaskId'));
+  const kv = bwrReadState_(ss);
+  const props = PropertiesService.getScriptProperties();
+  return { orders, tasks, opts: {
+    scanStart: kv.scanStart || '',
+    installOrderTypes: (props.getProperty('BWR_INSTALL_ORDER_TYPES') || '').split(','),
+    repStores: bwrParseRepStores_(props.getProperty('BWR_REP_STORES') || BWR.REP_STORES),
+  } };
+}
+
+/* =========================================================================
+ * Email: the verdict, the key figures and the biggest orders to chase, then a link to the page.
+ * Plain HTML tables with inline styles (Gmail and Outlook drop SVG and most CSS).
+ * ========================================================================= */
+
+function bwrSendReport_(periodEnd, recipients, isPreview) {
+  const inputs = bwrLoadModelInputs_(SpreadsheetApp.openById(BWR.SHEET_ID));
+  bwrRefreshSnapshot_(periodEnd, inputs);
+  const mail = bwrBuildSnapshot_(inputs, periodEnd, { maxItems: BWR.MAX_ITEMS_EMAIL, only: 'Whole company' });
+  const html = bwrRenderEmail_(mail.models['Whole company'], { cur: bwrRangeText_(mail.cur), prev: bwrRangeText_(mail.prev), asOf: bwrNice_(mail.asOf) },
+    bwrSnapshotUrl_());
+  const subject = (isPreview ? '[PREVIEW] ' : '') + mail.models['Whole company'].headline.title.replace(/\.$/, '') + ' (' + bwrRangeText_(mail.cur) + ')';
+  MailApp.sendEmail({ to: recipients.join(','), subject: subject, htmlBody: html, name: 'Classic Fireplace Reports' });
+  bwrLog_('bwrSendReport', true, subject + ' -> ' + recipients.join(','), 0, inputs.orders.length, 0);
+}
+
+/** "11 fewer than the 30 before", "$3.6K more than the $20.1K before", "Up from 47%". d: 1 up, -1 down, 0 same. */
+function bwrMoreLess_(cur, prev, f) {
+  if (cur === null || cur === undefined || prev === null || prev === undefined) return null;
+  const fmt = x => f === 'usd' ? bwrUsd_(x) : f === 'pct' ? Math.round(100 * x) + '%' : Math.round(x).toLocaleString('en-CA');
+  if (f === 'pct') {
+    const pts = Math.round(100 * cur) - Math.round(100 * prev);
+    return { d: Math.sign(pts), t: pts ? (pts > 0 ? 'Up from ' : 'Down from ') + fmt(prev) : 'Same as before (' + fmt(prev) + ')' };
+  }
+  const diff = cur - prev;
+  if (f === 'usd' ? Math.abs(diff) < 50 : Math.round(diff) === 0) return { d: 0, t: 'Same as the two weeks before (' + fmt(prev) + ')' };
+  return { d: Math.sign(diff), t: fmt(Math.abs(diff)) + (diff > 0 ? ' more' : f === 'usd' ? ' less' : ' fewer') + ' than the ' + fmt(prev) + ' before' };
+}
+
+function bwrRenderEmail_(m, when, url) {
+  const esc = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const FONT = "font-family:Archivo,'Helvetica Neue',Arial,sans-serif;";
+  const fmt = (x, f) => x === null || x === undefined ? '—' : f === 'usd' ? bwrUsd_(x) : f === 'pct' ? Math.round(100 * x) + '%' : Math.round(x).toLocaleString('en-CA');
+  const rng = (lo, hi, f) => f === 'pct' ? Math.round(100 * lo) + '–' + Math.round(100 * hi) + '%' : fmt(lo, f) + '–' + fmt(hi, f);
+  const REASON = {}; bwrActionDefs_().forEach(d => { REASON[d.key] = d.label; });
+  const LO = bwrLinkPattern_('order'), LC = bwrLinkPattern_('customer');
+  const a = (href, html) => href ? '<a href="' + esc(href) + '" style="color:inherit;text-decoration:underline;text-decoration-color:#A3B2B9">' + html + '</a>' : html;
+  const tone = m.headline.slow === -1 ? '#F2958A' : m.headline.slow === 1 ? '#6FD09C' : '#A3B2B9';
+
+  let h = '<div style="background:#E8ECEA;padding:24px 0"><table role="presentation" cellspacing="0" cellpadding="0" width="100%" ' +
+    'style="max-width:720px;margin:0 auto;border-collapse:collapse;' + FONT + 'color:#172024">';
+  // Verdict on iron
+  h += '<tr><td style="background:#1E282E;padding:28px 32px 8px;color:#fff">' +
+    '<div style="font-size:13px;color:#9FB0B8">Classic Fireplace &amp; BBQ Store &nbsp; Sales Snapshot</div>' +
+    '<div style="font-size:13px;color:#9FB0B8;margin-top:22px">' + esc(when.cur) + ', against ' + esc(when.prev) + '</div>' +
+    '<div style="font-size:36px;line-height:1.05;font-weight:bold;margin-top:8px;letter-spacing:-.01em">' + esc(m.headline.title.replace(/\.$/, '')) +
+    '<span style="color:' + tone + '">&nbsp;&#9679;</span></div>' +
+    '<div style="font-size:16px;line-height:1.5;color:#D3DCE0;margin-top:14px">' + esc(m.headline.text) + '</div></td></tr>';
+  // Key figures, three to a row
+  h += '<tr><td style="background:#1E282E;padding:8px 32px 28px"><table role="presentation" cellspacing="0" cellpadding="0" width="100%" style="border-collapse:collapse">';
+  for (let i = 0; i < m.figures.length; i += 3) {
+    h += '<tr>' + m.figures.slice(i, i + 3).map(f => {
+      const ml = bwrMoreLess_(f.value, f.prev, f.f);
+      const chg = ml ? (ml.d > 0 ? '&#9650; ' : ml.d < 0 ? '&#9660; ' : '') + esc(ml.t) : '';
+      const col = !ml ? '#E7EDF0' : ml.d > 0 ? '#6FD09C' : ml.d < 0 ? '#F2958A' : '#E7EDF0';
+      const flag = f.dir === -1 ? '<span style="color:#F2958A;font-weight:bold">Lower than normal. </span>'
+        : f.dir === 1 ? '<span style="color:#6FD09C;font-weight:bold">Higher than normal. </span>' : '';
+      return '<td width="33%" valign="top" style="padding:18px 16px 4px 0;border-top:1px solid #3A474E">' +
+        '<div style="font-size:13px;color:#A9B8BF">' + esc(f.label) + '</div>' +
+        '<div style="font-size:30px;font-weight:bold;color:#fff;margin:6px 0 4px">' + fmt(f.value, f.f) + '</div>' +
+        '<div style="font-size:13px"><b style="color:' + col + '">' + chg + '</b></div>' +
+        '<div style="font-size:12px;color:#8FA0A8;margin-top:6px">' + flag + (f.lo !== null ? 'Normally ' + rng(f.lo, f.hi, f.f) + '.' : '') + '</div></td>';
+    }).join('') + '</tr>';
+  }
+  h += '</table></td></tr>';
+  // Orders to chase
+  h += '<tr><td style="background:#F5F7F6;padding:26px 32px">' +
+    '<div style="font-size:20px;font-weight:bold">Orders to chase</div>' +
+    '<div style="font-size:14px;color:#4F5D64;margin:4px 0 14px">' + esc(m.chase.n ? m.chase.n + ' orders worth ' + bwrUsd_(m.chase.usd) +
+      ' as of ' + when.asOf + '. The biggest:' : 'Nothing overdue as of ' + when.asOf + '.') + '</div>';
+  if (m.chase.rows.length) {
+    h += '<table role="presentation" cellspacing="0" cellpadding="0" width="100%" style="border-collapse:collapse;font-size:14px">' +
+      m.chase.rows.map(r => '<tr><td style="padding:10px 10px 10px 0;border-top:1px solid #DDE3E2"><b>' + a(bwrLink_(LC, r.cid), esc(r.customer)) + '</b>' +
+        '<div style="font-size:12px;color:#75838A">' + a(bwrLink_(LO, r.id), 'SO ' + esc(r.so)) + ', ' + esc(r.store) + ', ' + esc(r.rep) + '</div></td>' +
+        '<td style="padding:10px 10px 10px 0;border-top:1px solid #DDE3E2;color:#4F5D64;font-size:13px">' + esc(REASON[r.reason]) +
+        (r.days !== null ? '<div style="font-size:12px;color:' + (r.days > 60 ? '#B23A2E' : '#75838A') + '">waiting ' + r.days + ' days</div>' : '') + '</td>' +
+        '<td align="right" style="padding:10px 0;border-top:1px solid #DDE3E2;font-weight:bold;white-space:nowrap">' + bwrUsd_(r.usd) + '</td></tr>').join('') +
+      '</table>';
+  }
+  h += '</td></tr>';
+  if (url) {
+    h += '<tr><td style="background:#F5F7F6;padding:4px 32px 30px"><a href="' + esc(url) + '" style="display:inline-block;background:#1E282E;color:#fff;' +
+      'text-decoration:none;font-weight:bold;font-size:15px;padding:12px 22px;border-radius:6px">Open the full snapshot</a>' +
+      '<div style="font-size:12px;color:#75838A;margin-top:10px">Stores, reps, what moved approved sales and how long jobs take.</div></td></tr>';
+  }
+  return h + '</table></div>';
+}
+
+
+/* =========================================================================
+ * Helpers
+ * ========================================================================= */
+
+/** True for "Install", "Installation", "Gas Install", "Installs"; false for pre-install, reminders, inspections, removals. */
+function bwrIsInstallTypeName_(name) {
+  const n = String(name || '').toLowerCase();
+  return /\binstall(ation|s)?\b/.test(n) && !/\bpre[\s-]?install|reminder|inspect|uninstall|removal/.test(n);
+}
+
+/** "Adam Stokes = Ajax; Jay Scott = Warehouse" (or one per line) -> {lower-case rep name: store}. */
+function bwrParseRepStores_(text) {
+  const map = {};
+  String(text || '').split(/[;\n]+/).forEach(pair => {
+    const i = pair.indexOf('=');
+    if (i < 0) return;
+    const rep = pair.slice(0, i).trim().toLowerCase(), store = pair.slice(i + 1).trim();
+    if (rep && store) map[rep] = store;
+  });
+  return map;
+}
+
+function bwrRecipients_() {
+  const v = PropertiesService.getScriptProperties().getProperty('BWR_RECIPIENTS') || '';
+  const list = v.split(',').map(s => s.trim()).filter(Boolean);
+  if (!list.length) throw new Error('Set Script Property BWR_RECIPIENTS.');
+  return list;
+}
+
+/** A BWR_STATE value as text: every value is a day; older saves may have left a Sheets Date or its long text. */
+function bwrStateValue_(v) {
+  if (v === '' || v === null || v === undefined) return '';
+  return bwrDay_(v) || String(v);
+}
+/** True for any Date object (works even when the Date came from another script realm). */
+function bwrIsDate_(v) { return Object.prototype.toString.call(v) === '[object Date]'; }
+
+function bwrToday_() { return Utilities.formatDate(new Date(), BWR.TZ, 'yyyy-MM-dd'); }
+function bwrNowStamp_() { return Utilities.formatDate(new Date(), BWR.TZ, 'yyyy-MM-dd HH:mm'); }
+
+/** Striven dates come back in company time, e.g. "2026-11-02T10:31:00" or "11/02/2026 10:31 AM". */
+function bwrDay_(s) {
+  if (!s) return '';
+  if (bwrIsDate_(s)) return Utilities.formatDate(s, BWR.TZ, 'yyyy-MM-dd');
+  const str = String(s);
+  let m = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return m[1] + '-' + m[2] + '-' + m[3];
+  m = str.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return m[3] + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2);
+  if (/[A-Za-z]{3} \d{1,2} \d{4}/.test(str)) {
+    const ms = Date.parse(str.replace(/\s*\(.*\)\s*$/, ''));
+    if (isFinite(ms)) return Utilities.formatDate(new Date(ms), BWR.TZ, 'yyyy-MM-dd');
+  }
+  return '';
+}
+
+function bwrAddDays_(day, n) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day))) throw new Error('bwrAddDays_: expected a yyyy-MM-dd day, got "' + day + '"');
+  const d = new Date(Date.UTC(+day.slice(0, 4), +day.slice(5, 7) - 1, +day.slice(8, 10)) + n * 864e5);
+  return d.toISOString().slice(0, 10);
+}
+function bwrDaysBetween_(a, b) { return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 864e5); }
+function bwrNice_(day) {
+  if (!day) return '';
+  const mo = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return mo[+day.slice(5, 7) - 1] + ' ' + (+day.slice(8, 10)) + ', ' + day.slice(0, 4);
+}
+/** Nearest-rank percentile; null when empty. */
+function bwrPct_(arr, p) {
+  if (!arr.length) return null;
+  const s = arr.slice().sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.max(0, Math.ceil(p * s.length) - 1))];
+}
+
+function bwrEnsureSheet_(ss, name, header) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) { sh.getRange(1, 1, 1, header.length).setValues([header]); sh.setFrozenRows(1); }
+  return sh;
+}
+
+function bwrReadTable_(ss, name, cols, keyCol) {
+  const sh = ss.getSheetByName(name);
+  const out = {};
+  if (!sh || sh.getLastRow() < 2) return out;
+  const vals = sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).getValues();
+  vals.forEach(r => {
+    const o = {};
+    cols.forEach((c, i) => { o[c] = bwrIsDate_(r[i]) ? bwrDay_(r[i]) : r[i]; });
+    if (o[keyCol] !== '' && o[keyCol] !== null) { o[keyCol] = String(o[keyCol]); out[o[keyCol]] = o; }
+  });
+  return out;
+}
+
+function bwrWriteTable_(ss, name, cols, map) {
+  const sh = ss.getSheetByName(name) || bwrEnsureSheet_(ss, name, cols);
+  const rows = Object.keys(map).map(k => cols.map(c => (map[k][c] === undefined || map[k][c] === null) ? '' : map[k][c]));
+  sh.getRange(1, 1, 1, cols.length).setValues([cols]);
+  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, cols.length).clearContent();
+  if (rows.length) {
+    const rng = sh.getRange(2, 1, rows.length, cols.length);
+    rng.setNumberFormat('@'); // keep dates as plain yyyy-MM-dd text, ids as text
+    rng.setValues(rows);
+  }
+}
+
+/** Appends one row to the Hub's API_USAGE_LOG, in the columns the Hub's other jobs use. */
+function bwrLog_(caller, ok, msg, calls, rows, secs) {
+  try {
+    const sh = SpreadsheetApp.openById(BWR.SHEET_ID).getSheetByName(BWR.SHEETS.usage);
+    if (!sh) { Logger.log(caller + ': ' + msg); return; }
+    const runId = 'BWR_' + Utilities.formatDate(new Date(), BWR.TZ, 'yyyyMMdd_HHmmss');
+    sh.appendRow([new Date(), runId, BWR.DATASET_KEY, '/v2/reports', 'GET',
+      calls, rows, Math.round(secs * 10) / 10, ok ? 'SUCCESS' : 'FAILED', String(msg).slice(0, 500), caller]);
+  } catch (e) { Logger.log('log failed: ' + e); }
+}
+
+/* =========================================================================
+ * Report-based sync
+ * Reads the two Striven reports (normally 2–4 API calls per run) and writes BWR_ORDERS / BWR_TASKS / BWR_JOB_TASKS.
+ *
+ * Definitions (agreed 2026-12-02)
+ *   Approved        = report "Approved On".
+ *   Fully invoiced  = Invoiced Total >= SO Total (and SO Total > 0); dated by "Last Invoiced Date".
+ *   Install done    = install task Done; dated by its Start Date (day on site). Switch with BWR_R.INSTALL_DONE_DATE.
+ *   Go-back         = task type "Return Trip ..." or a task whose name starts with "GO BACK".
+ *   Pre-inspection  = task type "Pre Inspection" (no Sales Order; linked to the job by customer + location).
+ *
+ * The Sales Order report lists Quoted, Approved, In Progress and Completed orders only. An order that leaves it
+ * (declined / lost / cancelled / deleted) is closed by the sync: status "Left report (was ...)", StatusId = Lost.
+ * Quotes that were already declined or lost before the first sync were never seen, so the close rate reads high
+ * for the first months; adding Declined / Lost / Canceled to the report's status filter in Striven fixes that.
+ * ========================================================================= */
+
+const BWR_R = {
+  PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI' },
+  PAGE_SIZE: 5000,
+  MAX_PAGES: 20,
+  WINDOW_DAYS: 365,            // both reports keep records modified in the last 12 months
+  INSTALL_DONE_DATE: 'START',  // 'START' = Start Date of the Done task; 'COMPLETED' = its Completion Date
+  GO_BACK_TYPE: /return\s*trip/i,
+  GO_BACK_NAME: /^\s*go\s*-?\s*back\b/i,
+  PRE_INSPECTION_TYPE: /pre[\s-]?inspect/i,
+  DELIVERY_TYPE: /deliver/i,
+  SERVICE_TYPE: /service/i,
+  JOB_TASKS_SHEET: 'BWR_JOB_TASKS',
+  // Report column display names first, then fallbacks. Matching ignores case, spaces and punctuation.
+  ORDER: {
+    SOId: ['SO_ID', 'Sales Order: SalesOrderId', 'SalesOrderId'],
+    Number: ['SO_Number', 'Sales Order: Number', 'OrderNumber'],
+    Name: ['SO_Name', 'Sales Order: Name'],
+    Type: ['SO_Type', 'Sales Order: Type'],
+    Status: ['SO_Status', 'Sales Order: Status'],
+    Created: ['SO_Created_On', 'Sales Order: Date Created', 'DateCreated'],
+    Rep: ['Sales Rep', 'Sales Order: Sales Rep: Full Name', 'SalesRep'],
+    Total: ['SO Total', 'Sales Order: Total', 'OrderTotal'],
+    CustomerId: ['CustomerId', 'Customer: CustomerId', 'Sales Order: Customer: CustomerId'],
+    Customer: ['CustomerName', 'Customer: Name', 'Customer Name'],
+    Approved: ['Approved On', 'Sales Order: Approved On'],
+    InProgressOn: ['In Progress On', 'InProgressOn', 'SO In Progress On', 'Status Changed On', 'Sales Order: In Progress On'],
+    LastInvoiced: ['Last Invoiced Date', 'Sales Order: Last Invoiced Date'],
+    Invoiced: ['Invoiced Total', 'Sales Order: Invoiced Total'],
+    LastModified: ['Date Last Modified', 'Sales Order: Date Last Modified', 'LastUpdatedDate'],
+    Store: ['Store', 'Store Name', 'Class', 'SO_Class', 'SO Class', 'Sales Order: Class'], // optional column
+  },
+  TASK: {
+    TaskId: ['Task Number', 'Task: Number', 'TaskId', 'Task ID'],
+    Name: ['Task Name', 'Task: Name'],
+    Type: ['Task Type', 'Task: Type'],
+    Status: ['Task Status', 'Task: Status'],
+    Start: ['Start Date', 'Task: Start Date', 'StartDate'],
+    InstallStatus: ['Task Installation Status', 'Installation Status', 'Task: Fireplace Installation: Installation Status'],
+    SOId: ['SO_ID', 'Sales Order: SalesOrderId', 'Task: Sales Order: SalesOrderId'],
+    SONumber: ['SO_Number', 'Sales Order: Number', 'Task: Sales Order: Number'],
+    CustomerId: ['CustomerId', 'Customer: CustomerId', 'Task: Customer: CustomerId'],
+    Customer: ['Customer Name', 'Task: Customer: Name', 'CustomerName'],
+    LocationId: ['LocationId', 'Location: LocationId', 'Task: Location: LocationId'],
+    Completed: ['Completion Date', 'Task: Completion Date', 'CompletionDate'],
+    AssignedTo: ['Assigned To', 'Task: Assigned To', 'AssignedTo'],
+    LastModified: ['Date Last Modified', 'Task: Date Last Modified', 'LastUpdatedDate'],
+  },
+};
+
+const BWR_JOB_TASK_COLS = ['TaskId', 'Kind', 'TaskName', 'TaskType', 'Status', 'StartDate', 'CompletedDate', 'InstallResult',
+  'SOId', 'SONumber', 'CustomerId', 'Customer', 'LocationId', 'AssignedTo', 'LastUpdated', 'SyncedAt'];
+
+/** Reads one row of each report and logs the raw row and which fields were recognised. Writes nothing. */
+function bwrReportProbe() {
+  const api = new BwrApi_(Date.now() + 5 * 60 * 1000);
+  [['orders', BWR_R.ORDER], ['tasks', BWR_R.TASK]].forEach(([key, fields]) => {
+    const prop = BWR_R.PROPS[key];
+    Logger.log('=== ' + prop + ' ===');
+    try {
+      const rows = bwrReadReport_(api, prop, 1, 1);
+      if (!rows.length) { Logger.log('  (no rows returned)'); return; }
+      Logger.log('  rows returned for a 1-row page: ' + rows.length + (rows.length > 1 ? ' (paging is ignored: the whole report comes back each call)' : ''));
+      Logger.log('  raw row: ' + JSON.stringify(rows[0]).slice(0, 1500));
+      const idx = bwrRIndex_(rows[0]);
+      Object.keys(fields).forEach(f => {
+        const v = bwrRGet_(idx, fields[f]);
+        Logger.log('  ' + (f + ':').padEnd(16) + (v === undefined ? 'MISSING' : JSON.stringify(v)));
+      });
+    } catch (e) {
+      Logger.log('  ERROR ' + String(e && e.message || e).slice(0, 300));
+    }
+  });
+  Logger.log('API calls: ' + api.calls + '. Every field should be found (null values are fine).');
+}
+
+/** Daily sync from the two reports, then the snapshot refresh. Safe to run any time. */
+function bwrSyncFromReports() {
+  const started = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return;
+  let api = null, ok = true, msg = '', rowsOut = 0;
+  try {
+    api = new BwrApi_(started + 25 * 60 * 1000);
+    const orderRows = bwrReadReport_(api, BWR_R.PROPS.orders);
+    const taskRows = bwrReadReport_(api, BWR_R.PROPS.tasks);
+    // An empty report almost always means a broken URL or filter, not "no business": keep the existing data.
+    if (!orderRows.length || !taskRows.length) {
+      throw new Error('A report came back empty (orders ' + orderRows.length + ', tasks ' + taskRows.length + '). Nothing was saved.');
+    }
+
+    const store = new BwrStore_();
+    const stamp = bwrNowStamp_(), today = bwrToday_();
+    const unmapped = { so: {}, task: {} };
+    const seenOrders = {};
+    let orderSkipped = 0;
+    orderRows.forEach(r => {
+      const id = bwrApplyOrderRow_(store, r, stamp, unmapped);
+      if (id) seenOrders[id] = true; else orderSkipped++;
+    });
+    if (!Object.keys(seenOrders).length) {
+      throw new Error('No order row had a Sales Order ID. Run bwrReportProbe() and check the column names. Nothing was saved.');
+    }
+
+    const job = bwrReadTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, 'TaskId');
+    const kinds = {};
+    let taskSkipped = 0;
+    taskRows.forEach(r => {
+      const kind = bwrApplyTaskRow_(store, job, r, stamp, unmapped);
+      if (kind) kinds[kind] = (kinds[kind] || 0) + 1; else taskSkipped++;
+    });
+
+    // Orders modified inside the window that are no longer in the report were declined, lost, cancelled or deleted:
+    // closed here so they stop showing as open quotes or approved jobs. If one comes back, the next sync restores it.
+    const recent = bwrAddDays_(today, -BWR_R.WINDOW_DAYS + 7);
+    const missing = Object.keys(store.orders).filter(k => !seenOrders[k] && store.orders[k].LastUpdated >= recent &&
+      store.orders[k].NeedsDetail === 'REPORT');
+    missing.forEach(k => {
+      const o = store.orders[k];
+      o.Status = 'Left report (was ' + (o.Status || '?') + ')';
+      o.StatusId = BWR.STATUS.LOST;
+      o.NeedsDetail = 'LEFT_REPORT';
+      o.DetailSyncedAt = stamp;
+    });
+
+    const windowStart = bwrAddDays_(today, -BWR_R.WINDOW_DAYS);
+    if (!store.state('scanStart') || store.state('scanStart') > windowStart) store.setState('scanStart', windowStart);
+    store.setState('lastReportSync', bwrNowStamp_());
+    store.save();
+    bwrWriteTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, job);
+
+    rowsOut = orderRows.length + taskRows.length;
+    msg = 'Report sync: ' + orderRows.length + ' order rows' + (orderSkipped ? ' (' + orderSkipped + ' without an ID skipped)' : '') +
+      ', ' + taskRows.length + ' task rows (' + Object.keys(kinds).map(k => k + ' ' + kinds[k]).join(', ') + ')' +
+      (taskSkipped ? ', ' + taskSkipped + ' without a task number skipped' : '') +
+      (missing.length ? '; ' + missing.length + ' orders left the report and were closed (declined/lost/cancelled/deleted): ' +
+        missing.slice(0, 10).map(k => store.orders[k].Number || k).join(', ') : '') +
+      (Object.keys(unmapped.so).length ? '; UNMAPPED SO statuses: ' + JSON.stringify(unmapped.so) : '') +
+      (Object.keys(unmapped.task).length ? '; UNMAPPED task statuses: ' + JSON.stringify(unmapped.task) : '') +
+      ' | API calls ' + api.calls;
+
+    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    Logger.log(msg);
+  } catch (e) {
+    ok = false;
+    msg = String(e && e.message || e);
+    throw e;
+  } finally {
+    bwrLog_('bwrSyncFromReports', ok, msg, api ? api.calls : 0, rowsOut, (Date.now() - started) / 1000);
+    lock.releaseLock();
+  }
+}
+
+// Status names (lower case, letters and digits only) -> Striven status ids. Add any name the sync log lists as UNMAPPED.
+const BWR_R_SO_STATUS = { incomplete: 18, quoted: 19, pending: 20, pendingapproval: 20, declined: 21, approved: 22,
+  canceled: 23, cancelled: 23, lost: 24, inprogress: 25, completed: 27 };
+const BWR_R_TASK_STATUS = { open: 48, done: 50, canceled: 51, cancelled: 51, onhold: 68 };
+
+/** Applies one Sales Order report row to BWR_ORDERS. Returns the SO id, or '' if the row has none. */
+function bwrApplyOrderRow_(store, row, stamp, unmapped) {
+  const F = BWR_R.ORDER, idx = bwrRIndex_(row);
+  const id = bwrRId_(bwrRGet_(idx, F.SOId));
+  if (!id) return '';
+  const o = store.order_(id);
+  const text = f => bwrRText_(bwrRGet_(idx, F[f]));
+  const day = f => bwrDay_(bwrRText_(bwrRGet_(idx, F[f])));
+
+  o.Number = text('Number') || o.Number || '';
+  o.Name = text('Name') || o.Name || '';
+  o.Type = text('Type') || o.Type || '';
+  o.Rep = text('Rep') || o.Rep || '';
+  o.CustomerId = bwrRId_(bwrRGet_(idx, F.CustomerId)) || o.CustomerId || '';
+  o.Customer = text('Customer') || o.Customer || '';
+  o.Status = text('Status') || o.Status || '';
+  const sid = BWR_R_SO_STATUS[bwrRNorm_(o.Status)];
+  if (!sid && o.Status && unmapped) unmapped.so[o.Status] = (unmapped.so[o.Status] || 0) + 1;
+  o.StatusId = sid || '';
+  if (day('Created')) o.DateCreated = day('Created');
+  o.IsChangeOrder = '';
+  const storeName = text('Store'); // only when the report has a Store / Class column
+  if (storeName) { o.Store = storeName; o.StoreSource = 'REPORT'; }
+
+  // Fully invoiced = invoiced total has reached the order total.
+  const total = bwrRMoney_(bwrRGet_(idx, F.Total));
+  const invoiced = bwrRMoney_(bwrRGet_(idx, F.Invoiced));
+  o.Total = total;
+  o.InvoiceStatusId = total > 0 && invoiced >= total - 0.005 ? BWR.INVOICE_STATUS.FULL
+    : (invoiced > 0 ? BWR.INVOICE_STATUS.PARTIAL : BWR.INVOICE_STATUS.NO);
+  o.InvoicedDate = o.InvoiceStatusId === BWR.INVOICE_STATUS.FULL ? (day('LastInvoiced') || o.InvoicedDate || '') : '';
+  o.InvoiceCheckedAt = '';
+
+  // Approved On wins. Orders that skip Approved (service) count from their In Progress date when the report has one,
+  // else their created date (source 'CREATED': kept out of the quote -> approved timing, where it would read 0 days).
+  const approved = day('Approved');
+  const progressed = [BWR.STATUS.IN_PROGRESS, BWR.STATUS.COMPLETED].indexOf(Number(o.StatusId)) >= 0;
+  if (approved) { o.ApprovedDate = approved; o.ApprovedSource = 'REPORT'; }
+  else if (progressed && day('InProgressOn')) { o.ApprovedDate = day('InProgressOn'); o.ApprovedSource = 'IN_PROGRESS'; }
+  else if (progressed && (!o.ApprovedDate || o.ApprovedSource === 'CREATED')) { o.ApprovedDate = o.DateCreated || ''; o.ApprovedSource = 'CREATED'; }
+  else if (!progressed && ['CREATED', 'IN_PROGRESS'].indexOf(o.ApprovedSource) >= 0) { o.ApprovedDate = ''; o.ApprovedSource = ''; }
+
+  o.LastUpdated = day('LastModified') || o.LastUpdated || '';
+  o.DetailSyncedAt = stamp;
+  o.NeedsDetail = 'REPORT'; // marks rows kept by the report sync
+  o.DetailFails = '';
+  o.DetailError = '';
+  return id;
+}
+
+/**
+ * Applies one Tasks report row. Every task goes to BWR_JOB_TASKS; install tasks linked to an order also go to
+ * BWR_TASKS, which the snapshot reads as "the order's install tasks". Returns the task kind, or '' if no task id.
+ */
+function bwrApplyTaskRow_(store, job, row, stamp, unmapped) {
+  const F = BWR_R.TASK, idx = bwrRIndex_(row);
+  const id = bwrRId_(bwrRGet_(idx, F.TaskId));
+  if (!id) return '';
+  const text = f => bwrRText_(bwrRGet_(idx, F[f]));
+  const day = f => bwrDay_(bwrRText_(bwrRGet_(idx, F[f])));
+  const type = text('Type'), name = text('Name'), status = text('Status');
+  const statusId = BWR_R_TASK_STATUS[bwrRNorm_(status)] || '';
+  if (!statusId && status && unmapped) unmapped.task[status] = (unmapped.task[status] || 0) + 1;
+  const soId = bwrRId_(bwrRGet_(idx, F.SOId));
+  const kind = bwrTaskKind_(type, name);
+  const start = day('Start'), completed = day('Completed'), installResult = text('InstallStatus');
+
+  job[id] = {
+    TaskId: id, Kind: kind, TaskName: name, TaskType: type, Status: status, StartDate: start, CompletedDate: completed,
+    InstallResult: installResult, SOId: soId, SONumber: bwrRId_(bwrRGet_(idx, F.SONumber)),
+    CustomerId: bwrRId_(bwrRGet_(idx, F.CustomerId)), Customer: text('Customer'), LocationId: bwrRId_(bwrRGet_(idx, F.LocationId)),
+    AssignedTo: text('AssignedTo'), LastUpdated: day('LastModified'), SyncedAt: stamp,
+  };
+
+  if (kind !== 'INSTALL' || !soId) {
+    delete store.tasks[id]; // e.g. a "GO BACK" install-type task: it must not count as the install
+    return kind;
+  }
+  const t = store.tasks[id] || (store.tasks[id] = { TaskId: id });
+  t.SOId = soId;
+  t.TaskType = type;
+  t.StatusId = statusId;
+  t.Status = status;
+  t.StartDate = start;
+  if (statusId === BWR.TASK.DONE) {
+    const useCompleted = BWR_R.INSTALL_DONE_DATE === 'COMPLETED';
+    t.DoneDate = useCompleted ? (completed || start) : (start || completed);
+    t.DoneDateSource = t.DoneDate === start ? 'REPORT_START' : 'REPORT_COMPLETED';
+  } else {
+    t.DoneDate = '';
+    t.DoneDateSource = '';
+  }
+  t.InstallResult = installResult;
+  t.DetailSyncedAt = stamp;
+  t.NeedsDetail = '';
+  t.DetailFails = '';
+  t.DetailError = '';
+  return kind;
+}
+
+/** GO_BACK, PRE_INSPECTION, INSTALL, DELIVERY, SERVICE or OTHER. Go-backs are checked first: some are install-type tasks. */
+function bwrTaskKind_(type, name) {
+  if (BWR_R.GO_BACK_TYPE.test(type) || BWR_R.GO_BACK_NAME.test(name)) return 'GO_BACK';
+  if (BWR_R.PRE_INSPECTION_TYPE.test(type)) return 'PRE_INSPECTION';
+  if (bwrIsInstallTypeName_(type)) return 'INSTALL';
+  if (BWR_R.DELIVERY_TYPE.test(type)) return 'DELIVERY';
+  if (BWR_R.SERVICE_TYPE.test(type)) return 'SERVICE';
+  return 'OTHER';
+}
+
+/** Reads a report (all pages). size/maxPages are only for the probe. Throws instead of returning a partial report. */
+function bwrReadReport_(api, propName, size, maxPages) {
+  const urls = { Striven_SOStatus_ReportAPI: Striven_SOStatus_ReportAPI, Striven_TasksVsSO_ReportAPI: Striven_TasksVsSO_ReportAPI };
+  const base = PropertiesService.getScriptProperties().getProperty(propName) || urls[propName];
+  if (!base) throw new Error('No URL for report ' + propName + ': set a Script Property named ' + propName + ' to the report URL.');
+  const pageSize = size || BWR_R.PAGE_SIZE;
+  const pages = maxPages || BWR_R.MAX_PAGES;
+  const all = [];
+  for (let page = 0; page < pages; page++) {
+    const url = base + (base.indexOf('?') < 0 ? '?' : '&') + 'PageIndex=' + page + '&PageSize=' + pageSize;
+    const rows = bwrReportRows_(bwrReportFetch_(api, url));
+    for (let i = 0; i < rows.length; i++) all.push(rows[i]);
+    // Fewer rows than asked = last page. More rows than asked = Striven ignored paging and sent the whole report.
+    if (rows.length !== pageSize || maxPages) return all;
+  }
+  throw new Error(propName + ' was still returning full pages after ' + pages + ' pages; nothing was saved.');
+}
+
+/** GET with the Hub's token; retries rate limits and server errors within the run's deadline. */
+function bwrReportFetch_(api, url) {
+  if (!api.token) api.auth_();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    api.checkTime_();
+    const res = UrlFetchApp.fetch(url, {
+      method: 'get', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + api.token, Accept: 'application/json' },
+    });
+    api.calls++;
+    const code = res.getResponseCode();
+    if (code >= 200 && code < 300) { const t = res.getContentText(); return t ? JSON.parse(t) : []; }
+    if (code === 401 && attempt === 0) {
+      CacheService.getScriptCache().remove('BWR_STRIVEN_TOKEN');
+      api.token = null; api.auth_();
+      continue;
+    }
+    if (code === 429 || code >= 500) {
+      if (code === 429) api.stats.r429++; else api.stats.r5xx++;
+      api.sleep_(Math.min(Math.pow(2, attempt + 1), 30) * 1000);
+      continue;
+    }
+    // Never log the URL: it contains the report's access key.
+    throw new Error('Striven report request failed ' + code + ': ' + res.getContentText().slice(0, 300));
+  }
+  throw new Error('Striven report request: retries exhausted.');
+}
+
+function bwrReportRows_(json) {
+  if (Array.isArray(json)) return json;
+  if (json && typeof json === 'object') {
+    const keys = ['data', 'Data', 'rows', 'Rows', 'items', 'Items'];
+    for (let i = 0; i < keys.length; i++) if (Array.isArray(json[keys[i]])) return json[keys[i]];
+  }
+  throw new Error('Unexpected report response: ' + JSON.stringify(json).slice(0, 200));
+}
+
+function bwrRNorm_(s) { return String(s === null || s === undefined ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, ''); }
+
+/** Row keys normalised once, so "SO_ID", "SO ID" and "soId" all match. */
+function bwrRIndex_(row) {
+  const idx = {};
+  Object.keys(row || {}).forEach(k => { const n = bwrRNorm_(k); if (!(n in idx)) idx[n] = row[k]; });
+  return idx;
+}
+function bwrRGet_(idx, aliases) {
+  for (let i = 0; i < aliases.length; i++) {
+    const n = bwrRNorm_(aliases[i]);
+    if (n in idx) return idx[n];
+  }
+  return undefined;
+}
+/** Text of a cell; lookup values ({id, name}) give their name, lists are joined. */
+function bwrRText_(v) {
+  if (v === null || v === undefined) return '';
+  if (Array.isArray(v)) return v.map(bwrRText_).filter(Boolean).join(', ');
+  if (typeof v === 'object') {
+    const keys = ['name', 'Name', 'text', 'Text', 'value', 'Value', 'fullName', 'FullName'];
+    for (let i = 0; i < keys.length; i++) if (v[keys[i]] !== undefined && v[keys[i]] !== null) return bwrRText_(v[keys[i]]);
+    return '';
+  }
+  return String(v).trim();
+}
+/** Numeric id as text ("28,236" -> "28236"); '' when the cell is not a positive whole number. */
+function bwrRId_(v) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) v = v.id !== undefined ? v.id : (v.Id !== undefined ? v.Id : v.value);
+  const s = String(v === null || v === undefined ? '' : v).replace(/[,\s]/g, '').replace(/\.0+$/, '');
+  return /^[1-9]\d*$/.test(s) ? s : '';
+}
+/** "$1,234.50", "(12.00)", 1234.5 -> number. */
+function bwrRMoney_(v) {
+  if (typeof v === 'number') return v;
+  const s = bwrRText_(v);
+  if (!s) return 0;
+  const n = Number(s.replace(/[^0-9.\-]/g, ''));
+  if (!isFinite(n)) return 0;
+  return /^\(.*\)$/.test(s) ? -Math.abs(n) : n;
+}
+
+/* =========================================================================
+ * The page itself (HTML, CSS and the small script that draws the charts). Served by doGet().
+ * ========================================================================= */
+const BWR_PAGE_HTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sales Snapshot | Classic Fireplace &amp; BBQ Store</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,300..800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --iron: #1E282E;      /* cast iron: the top of the page */
+    --iron-2: #2A363D;
+    --iron-line: rgba(255,255,255,.13);
+    --stone: #E8ECEA;     /* hearth stone: the page */
+    --slab: #F5F7F6;      /* lighter stone: the plot areas */
+    --ink: #172024;
+    --ink-2: #4F5D64;
+    --ink-3: #75838A;
+    --rule: #CBD3D2;
+    --steel: #A3B2B9;     /* the two weeks before */
+    --bar: #2E3E47;       /* these two weeks */
+    --brass: #B98A2E;     /* goals and the latest value */
+    --brass-hi: #D9AE57;
+    --good: #2D7A55;  --good-hi: #6FD09C;
+    --bad:  #B23A2E;  --bad-hi:  #F2958A;
+    --mono-num: "tnum" 1, "lnum" 1;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--stone); color: var(--ink);
+    font: 400 15px/1.55 Archivo, "Helvetica Neue", Arial, sans-serif; font-variation-settings: "wdth" 100; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 40px; }
+  button, select { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 2px; }
+
+  /* ---- Top: verdict and key figures, on iron */
+  .hero { background: var(--iron); color: #fff; padding: 26px 0 0; }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+  .brand { display: flex; align-items: baseline; gap: 14px; }
+  .brand b { font-size: 15px; font-weight: 650; letter-spacing: .01em; }
+  .brand span { font-size: 15px; color: #9FB0B8; }
+  .picker { display: flex; align-items: center; gap: 10px; color: #9FB0B8; font-size: 14px; }
+  .picker select { appearance: none; -webkit-appearance: none; background: var(--iron-2); border: 1px solid rgba(255,255,255,.22);
+    color: #fff; font-weight: 600; font-size: 15px; padding: 9px 40px 9px 14px; border-radius: 6px; cursor: pointer; min-width: 220px;
+    background-image: linear-gradient(45deg, transparent 50%, var(--brass-hi) 50%), linear-gradient(135deg, var(--brass-hi) 50%, transparent 50%);
+    background-position: calc(100% - 19px) 52%, calc(100% - 14px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
+  .picker select:hover { border-color: var(--brass-hi); }
+  .picker select option { color: #000; background: #fff; }
+  .period { margin: 46px 0 10px; color: #9FB0B8; font-size: 15px; }
+  h1 { margin: 0; max-width: 18ch; font-weight: 720; font-size: clamp(40px, 6vw, 72px); line-height: .98;
+    font-variation-settings: "wdth" 72; letter-spacing: -.005em; }
+  h1 .tone { display: inline-block; width: .34em; height: .34em; border-radius: 50%; margin-left: .18em; vertical-align: .12em; background: var(--steel); }
+  h1 .tone.slow { background: var(--bad-hi); } h1 .tone.busy { background: var(--good-hi); }
+  .lede { margin: 20px 0 0; max-width: 66ch; font-size: 19px; line-height: 1.5; color: #D3DCE0; }
+  .figs { display: grid; grid-template-columns: repeat(6, 1fr); margin-top: 48px; border-top: 1px solid var(--iron-line); }
+  .figs.n4 { grid-template-columns: repeat(4, 1fr); }
+  .fig { padding: 20px 22px 24px 0; margin-right: 22px; border-right: 1px solid var(--iron-line); min-width: 0; }
+  .fig:last-child { border-right: 0; margin-right: 0; }
+  .fig .lab { font-size: 13.5px; color: #A9B8BF; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fig .val { font-size: 40px; line-height: 1.05; margin: 8px 0 6px; font-weight: 560; font-variation-settings: "wdth" 108;
+    font-feature-settings: var(--mono-num); letter-spacing: -.01em; }
+  .fig .chg { font-size: 13.5px; color: #A9B8BF; min-height: 2.9em; font-feature-settings: var(--mono-num); }
+  .fig .chg b { font-weight: 650; color: #E7EDF0; }
+  .fig .chg b.up { color: var(--good-hi); } .fig .chg b.down { color: var(--bad-hi); }
+  .fig svg { display: block; width: 100%; height: 44px; margin: 14px 0 10px; overflow: visible; }
+  .fig .norm { min-height: 3.2em; }
+  .fignote { margin: 0; padding: 0 0 22px; font-size: 12.5px; color: #8FA0A8; }
+  .fig .norm { font-size: 12.5px; color: #8FA0A8; font-feature-settings: var(--mono-num); }
+  .flag { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 650; padding: 2px 8px 2px 6px;
+    border-radius: 999px; margin-bottom: 6px; }
+  .flag.low { background: rgba(242,149,138,.16); color: var(--bad-hi); }
+  .flag.high { background: rgba(111,208,156,.15); color: var(--good-hi); }
+  .flag.neutral { background: rgba(255,255,255,.08); color: #C9D3D8; }
+
+  /* ---- Sections: a title rail on the left, the evidence on the right */
+  main { padding: 8px 0 60px; }
+  .sec { display: grid; grid-template-columns: 260px 1fr; gap: 48px; padding: 44px 0; border-top: 1px solid var(--rule); }
+  .sec:first-child { border-top: 0; }
+  .rail h2 { margin: 0 0 10px; font-size: 24px; line-height: 1.15; font-weight: 680; font-variation-settings: "wdth" 84; }
+  .rail p { margin: 0; color: var(--ink-2); font-size: 14.5px; max-width: 34ch; }
+  .rail .key { margin-top: 16px; display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); }
+  .rail .key i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: -1px; }
+  .rail .key i.tick { width: 3px; height: 14px; margin: 0 13px 0 6px; vertical-align: -3px; }
+  .rail .say { margin: 0 0 12px; color: var(--ink); font-size: 16px; line-height: 1.5; max-width: 36ch; }
+  .rail .how { margin: 0; color: var(--ink-3); font-size: 13.5px; max-width: 36ch; }
+  .fig .unit { font-size: 12.5px; color: #A9B8BF; margin: -2px 0 6px; }
+  .fig .norm .flag { margin: 0 6px 6px 0; }
+  .figs.n5 { grid-template-columns: repeat(5, 1fr); }
+  .brk { grid-template-columns: 150px 1fr 190px; }
+  .pair { display: grid; gap: 4px; }
+  .ln { display: flex; align-items: center; gap: 10px; height: 16px; }
+  .ln i { display: block; height: 12px; border-radius: 0 3px 3px 0; min-width: 2px; }
+  .ln i.now { background: var(--bar); } .ln i.was { background: var(--steel); }
+  .ln span { font-size: 13.5px; font-weight: 620; font-feature-settings: var(--mono-num); white-space: nowrap; }
+  .ln span.dim { font-weight: 400; color: var(--ink-3); }
+  .note { color: var(--ink-2); font-size: 14.5px; }
+  .plot { background: var(--slab); border-radius: 10px; padding: 26px 28px; }
+
+  /* waterfall */
+  .wf { overflow-x: auto; }
+  .wf svg { width: 100%; min-width: 620px; height: auto; display: block; overflow: visible; }
+  .wf text { font-family: inherit; font-feature-settings: var(--mono-num); }
+
+  /* store / rep rows */
+  .rows { display: grid; gap: 2px; }
+  .row { display: grid; grid-template-columns: 150px 1fr 120px 130px; align-items: center; gap: 22px; padding: 11px 0;
+    border-bottom: 1px solid #E1E6E5; }
+  .row:last-child { border-bottom: 0; }
+  .row .nm { font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track { position: relative; height: 22px; }
+  .track .fill { position: absolute; left: 0; top: 4px; height: 14px; background: var(--bar); border-radius: 0 4px 4px 0; }
+  .track .was { position: absolute; top: 0; width: 3px; height: 22px; background: var(--steel); border-radius: 2px; transform: translateX(-1px); }
+  .track .goal { position: absolute; top: -3px; width: 2px; height: 28px; background: var(--brass); }
+  .track .goal span { position: absolute; top: -17px; left: 50%; transform: translateX(-50%); font-size: 11.5px; color: #8A6A22; white-space: nowrap; }
+  .num { text-align: right; font-feature-settings: var(--mono-num); }
+  .num b { display: block; font-size: 16px; font-weight: 620; }
+  .num small, .sub { display: block; font-size: 12.5px; color: var(--ink-3); }
+  .num small.up { color: var(--good); } .num small.down { color: var(--bad); }
+  .q { font-feature-settings: var(--mono-num); font-size: 14px; }
+  .q .sub.low { color: var(--bad); font-weight: 600; } .q .sub.high { color: var(--good); font-weight: 600; }
+  .others { margin-top: 18px; font-size: 14px; color: var(--ink-2); }
+
+  /* steps */
+  .steps .row { grid-template-columns: 230px 1fr 230px; }
+  .steps .fill.late { background: var(--bad); }
+  .steps .num b { font-size: 18px; }
+
+  /* orders to chase */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+  .chip { border: 1px solid var(--rule); background: transparent; border-radius: 999px; padding: 6px 13px; font-size: 13.5px; cursor: pointer; color: var(--ink-2); }
+  .chip b { color: var(--ink); font-weight: 650; margin-left: 4px; font-feature-settings: var(--mono-num); }
+  .chip:hover { border-color: var(--ink-3); }
+  .chip[aria-pressed="true"] { background: var(--iron); border-color: var(--iron); color: #D3DCE0; }
+  .chip[aria-pressed="true"] b { color: #fff; }
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+  th { text-align: left; font-weight: 600; font-size: 12.5px; color: var(--ink-3); padding: 0 12px 10px 0; border-bottom: 1px solid var(--rule); }
+  td { padding: 12px 12px 12px 0; border-bottom: 1px solid #DDE3E2; vertical-align: top; }
+  td.c b { font-weight: 620; } td .sub { margin-top: 2px; }
+  th.r, td.r { text-align: right; padding-right: 0; font-feature-settings: var(--mono-num); }
+  td.days { font-feature-settings: var(--mono-num); white-space: nowrap; }
+  td.days.old { color: var(--bad); font-weight: 620; }
+  td.v { width: 210px; }
+  .vbar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+  .vbar i { display: block; height: 8px; background: var(--brass); border-radius: 0 3px 3px 0; opacity: .85; }
+  .more { margin-top: 16px; background: none; border: 1px solid var(--rule); border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+  .more:hover { border-color: var(--ink-3); }
+  .empty { padding: 26px 0; color: var(--ink-2); }
+
+  /* 6-month trend */
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .tab { border: 1px solid var(--rule); background: transparent; border-radius: 6px; padding: 7px 13px; font-size: 13.5px; cursor: pointer; color: var(--ink-2); }
+  .tab:hover { border-color: var(--ink-3); }
+  .tab[aria-selected="true"] { background: var(--iron); border-color: var(--iron); color: #fff; font-weight: 600; }
+  .tc { overflow-x: auto; }
+  .tc svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .tc text, .ag text { font-family: inherit; font-feature-settings: var(--mono-num); }
+
+  /* quotes against normal: a band and a dot */
+  .rd { position: relative; height: 22px; margin: 2px 0 4px; }
+  .rd .ax { position: absolute; left: 0; right: 0; top: 10px; height: 2px; background: #DCE2E1; border-radius: 1px; }
+  .rd .band { position: absolute; top: 5px; height: 12px; background: #C9D2D5; border-radius: 6px; }
+  .rd .dot { position: absolute; top: 4px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; background: var(--bar); border: 2px solid var(--slab); }
+  .rd .dot.low { background: var(--bad); } .rd .dot.high { background: var(--good); }
+  .q .qn { font-size: 13px; color: var(--ink-2); }
+  .q .qn b { color: var(--ink); font-weight: 650; }
+
+  /* work in hand */
+  .pipe { display: flex; gap: 2px; height: 46px; }
+  .pipe i { display: block; height: 100%; min-width: 3px; }
+  .pipe i:first-child { border-radius: 6px 0 0 6px; } .pipe i:last-child { border-radius: 0 6px 6px 0; }
+  .pipe-k { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-top: 18px; }
+  .pipe-k > div { border-top: 4px solid; padding-top: 10px; }
+  .pipe-k .l { font-size: 13px; color: var(--ink-2); }
+  .pipe-k .v { font-size: 24px; font-weight: 600; font-variation-settings: "wdth" 104; font-feature-settings: var(--mono-num); margin: 2px 0; }
+  .pipe-k .s { font-size: 12.5px; color: var(--ink-3); font-feature-settings: var(--mono-num); }
+  .pipe-sum { display: flex; justify-content: space-between; gap: 16px; font-size: 13px; color: var(--ink-2); margin-bottom: 8px; }
+  .pipe-sum b { color: var(--ink); }
+
+  /* how old the orders to chase are */
+  .ag { margin-bottom: 26px; }
+  .ag-key { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12.5px; color: var(--ink-2); margin-bottom: 12px; }
+  .ag-key i { display: inline-block; width: 12px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .ag-row { display: grid; grid-template-columns: 200px 1fr 70px; gap: 14px; align-items: center; padding: 6px 0; cursor: pointer;
+    background: none; border: 0; width: 100%; text-align: left; border-radius: 6px; }
+  .ag-row:hover .nm { text-decoration: underline; }
+  .ag-row.dim { opacity: .38; }
+  .ag-row .nm { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ag-row .st { display: flex; gap: 2px; height: 16px; }
+  .ag-row .st i { display: block; height: 100%; }
+  .ag-row .st i:first-child { border-radius: 3px 0 0 3px; } .ag-row .st i:last-child { border-radius: 0 3px 3px 0; }
+  .ag-row .t { text-align: right; font-size: 13.5px; font-weight: 620; font-feature-settings: var(--mono-num); }
+  .ag-h { font-size: 12.5px; color: var(--ink-3); margin: 0 0 8px; }
+
+  a.sv { color: inherit; text-decoration: none; border-bottom: 1px solid transparent; }
+  a.sv:hover { border-bottom-color: currentColor; }
+  a.sv .ext { color: var(--ink-3); font-size: 11px; }
+  td .sub a.sv { color: var(--ink-2); }
+
+  footer { border-top: 1px solid var(--rule); padding: 26px 0 0; color: var(--ink-3); font-size: 13px; }
+  details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+  details ul { margin: 12px 0 0; padding-left: 18px; max-width: 90ch; color: var(--ink-2); }
+  details li { margin: 5px 0; }
+  footer p { margin: 18px 0 0; }
+
+  #tip { position: fixed; pointer-events: none; z-index: 10; background: var(--ink); color: #fff; font-size: 13px; line-height: 1.4;
+    padding: 7px 10px; border-radius: 6px; max-width: 260px; opacity: 0; transition: opacity .08s; font-feature-settings: var(--mono-num); }
+  #tip.on { opacity: 1; }
+
+  @media (max-width: 1100px) {
+    .figs, .figs.n4 { grid-template-columns: repeat(3, 1fr); }
+    .fig:nth-child(3n) { border-right: 0; margin-right: 0; }
+    .fig:nth-child(n+4) { border-top: 1px solid var(--iron-line); }
+  }
+  @media (max-width: 860px) {
+    .wrap { padding: 0 20px; }
+    .sec { grid-template-columns: 1fr; gap: 20px; padding: 34px 0; }
+    .row { grid-template-columns: 110px 1fr 96px; }
+    .row .q { display: none; }
+    .steps .row { grid-template-columns: 1fr 110px; } .steps .track { grid-column: 1 / -1; grid-row: 2; }
+    td.v { width: auto; } .vbar i { display: none; } .hide-s { display: none; }
+    .pipe-k { grid-template-columns: repeat(2, 1fr); }
+    .ag-row { grid-template-columns: 130px 1fr 56px; }
+    .plot.tc { padding: 18px 14px; }
+  }
+  @media (max-width: 560px) {
+    .figs, .figs.n4 { grid-template-columns: repeat(2, 1fr); }
+    .fig:nth-child(3n) { border-right: 1px solid var(--iron-line); margin-right: 22px; }
+    .fig:nth-child(2n) { border-right: 0; margin-right: 0; }
+    .fig:nth-child(n+3) { border-top: 1px solid var(--iron-line); }
+    .fig .val { font-size: 32px; }
+  }
+  @media print {
+    body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .picker, .chips, .more, .tabs { display: none; } .sec { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <div class="bar">
+      <div class="brand"><b>Classic Fireplace &amp; BBQ Store</b><span>Sales Snapshot</span></div>
+      <label class="picker">Showing <select id="view" aria-label="Store or team"></select></label>
+    </div>
+    <p class="period" id="period"></p>
+    <h1 id="title"></h1>
+    <p class="lede" id="lede"></p>
+    <div class="figs" id="figs"></div>
+    <p class="fignote" id="fignote"></p>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="sec" id="s-trend">
+    <div class="rail"><h2>The last 6 months</h2>
+      <p class="say" id="trend-say"></p>
+      <p class="how">One column per two weeks. Pick a measure above the chart.</p>
+      <div class="key"><span><i style="background:var(--bar)"></i>These two weeks</span><span><i style="background:var(--steel)"></i>Earlier two-week periods</span><span><i style="background:#DCD3BE"></i>Normal range for now</span></div></div>
+    <div><div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div></div>
+  </section>
+  <section class="sec" id="s-bridge">
+    <div class="rail"><h2>What changed approved sales</h2>
+      <p class="say" id="bridge-say"></p>
+      <p class="how">Approved sales = jobs approved × the average job. The middle bars show how much each of the two changed the total.</p></div>
+    <div id="bridge"></div>
+  </section>
+  <section class="sec" id="s-break">
+    <div class="rail"><h2 id="break-title"></h2>
+      <p class="say" id="break-say"></p>
+      <div class="key"><span><i style="background:var(--bar)"></i>These two weeks</span><span><i style="background:var(--steel)"></i>The two weeks before</span>
+        <span id="break-key-q"><i style="background:#C9D2D5;border-radius:5px;width:22px"></i>Normal quotes, the dot is now</span></div></div>
+    <div id="break"></div>
+  </section>
+  <section class="sec" id="s-steps">
+    <div class="rail"><h2>How long jobs take</h2>
+      <p class="say" id="steps-say"></p>
+      <p class="how">Typical days = half the jobs took this long or less, counting jobs that finished the step in the last 90 days.</p>
+      <div class="key"><span><i style="background:var(--bar)"></i>Within the goal</span><span><i style="background:var(--bad)"></i>Slower than the goal</span><span><i class="tick" style="background:var(--brass)"></i>Goal</span></div></div>
+    <div id="steps"></div>
+  </section>
+  <section class="sec" id="s-pipe">
+    <div class="rail"><h2>Work in hand</h2>
+      <p class="say" id="pipe-say"></p>
+      <p class="how" id="pipe-how"></p></div>
+    <div class="plot" id="pipe"></div>
+  </section>
+  <section class="sec" id="s-chase">
+    <div class="rail"><h2>Orders to chase</h2>
+      <p class="say" id="chase-say"></p>
+      <p class="how" id="chase-how">The chart shows how long each kind has been waiting. Click a row or a button to list one kind; the table is biggest first.</p></div>
+    <div id="chase"></div>
+  </section>
+  <footer>
+    <details>
+      <summary>How these numbers are worked out</summary>
+      <ul>
+        <li>Quotes are sales orders created in Striven. Approved uses Striven's "Approved On" date; service orders count from the day they went In Progress.</li>
+        <li>Customers who said yes: of the customers quoted in the last 90 days, the share who approved at least one quote. A customer with several quotes counts once. Recent quotes have had less time to be answered, so this rises a little as they are decided.</li>
+        <li>Approved sales = jobs approved × the average job. "What changed approved sales" splits the change between those two.</li>
+        <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means quotes fell below it.</li>
+        <li>Installs done counts install tasks marked Done and "Completely Done", dated by the day on site. Fully invoiced means invoices reached the order total.</li>
+        <li>Quote options: quotes for one customer written within 14 days of each other count as options for one job. Once one is approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes in Work in hand and to Quote with no answer.</li>
+        <li>Showrooms are all stores except Service and online orders. Orders to chase are worked out every night.</li>
+      </ul>
+    </details>
+    <p id="stamp"></p>
+  </footer>
+</main>
+<div id="tip" role="tooltip"></div>
+
+<script>
+var SNAP = __SNAPSHOT_JSON__;
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var REASONS = {
+    installProblem: 'Install partly done',
+    installedNotInvoiced: 'Installed, not invoiced',
+    approvedNoInstall: 'Approved, no install booked',
+    approvedNotInvoiced: 'Approved, not invoiced',
+    staleQuote: 'Quote with no answer'
+  };
+  var REASON_LONG = {
+    installProblem: 'Install partly done, not finished',
+    installedNotInvoiced: 'Installed over ' + SNAP.targets.installedToInvoiced + ' days ago, not invoiced',
+    approvedNoInstall: 'Approved over ' + SNAP.targets.approvedToInstalled + ' days ago, no install booked',
+    approvedNotInvoiced: 'Approved over ' + SNAP.targets.approvedNotInvoiced + ' days ago, not invoiced',
+    staleQuote: 'Quote open over ' + SNAP.targets.quoteStale + ' days, no answer yet'
+  };
+
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function usd(v) {
+    var a = Math.abs(v || 0), sign = v < 0 ? '−' : '';
+    if (a >= 1e6) return sign + '$' + (a / 1e6).toFixed(2) + 'M';
+    if (a >= 1e5) return sign + '$' + Math.round(a / 1e3) + 'K';
+    if (a >= 1e3) return sign + '$' + (a / 1e3).toFixed(1) + 'K';
+    return sign + '$' + Math.round(a);
+  }
+  function num(n) { return Math.round(n).toLocaleString('en-CA'); }
+  function fmt(x, f) { return x == null ? '—' : f === 'usd' ? usd(x) : f === 'pct' ? Math.round(100 * x) + '%' : num(x); }
+  function range(lo, hi, f) { return f === 'pct' ? Math.round(100 * lo) + '–' + Math.round(100 * hi) + '%' : fmt(lo, f) + '–' + fmt(hi, f); }
+  function signed(x) { return (Math.round(x) > 0 ? '+' : Math.round(x) < 0 ? '−' : '') + usd(Math.abs(x)); }
+  function change(cur, prev, f) {
+    if (cur == null || prev == null) return null;
+    if (f === 'pct') { var pts = Math.round(100 * cur) - Math.round(100 * prev); return { d: Math.sign(pts), t: pts ? Math.abs(pts) + ' pts' : 'no change' }; }
+    if (!prev) return cur ? { d: 1, t: 'new' } : null;
+    var p = Math.round(100 * (cur - prev) / prev);
+    return { d: Math.sign(p), t: p ? Math.min(Math.abs(p), 999) + '%' : 'no change' };
+  }
+  function arrow(d) { return d > 0 ? '▲ ' : d < 0 ? '▼ ' : ''; }
+
+  // ---- Plain-English pieces used by every section
+  var BEFORE = 'the two weeks before';
+  function moreLess(cur, prev, f) {
+    // "11 fewer than the 30 before", "$3.6K more than the $20.1K before", "up from 47%"
+    if (cur == null || prev == null) return null;
+    if (f === 'pct') {
+      var pts = Math.round(100 * cur) - Math.round(100 * prev);
+      return { d: Math.sign(pts), t: pts ? (pts > 0 ? 'Up from ' : 'Down from ') + fmt(prev, f) : 'Same as before (' + fmt(prev, f) + ')' };
+    }
+    var diff = cur - prev, same = f === 'usd' ? Math.abs(diff) < 50 : Math.round(diff) === 0;
+    if (same) return { d: 0, t: 'Same as ' + BEFORE + ' (' + fmt(prev, f) + ')' };
+    var word = f === 'usd' ? (diff > 0 ? ' more' : ' less') : (diff > 0 ? ' more' : ' fewer');
+    return { d: Math.sign(diff), t: fmt(Math.abs(diff), f) + word + ' than the ' + fmt(prev, f) + ' before' };
+  }
+  // Links into Striven (patterns set in the script; none set = plain text)
+  var LINKS = SNAP.links || {};
+  function to(kind, id, html, label) {
+    var p = LINKS[kind];
+    if (!p || !id) return html;
+    return '<a class="sv" href="' + esc(p.replace('{id}', encodeURIComponent(id))) + '" target="_blank" rel="noopener" title="' + esc(label) + '">' + html + '</a>';
+  }
+  function list(names) { return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]; }
+
+  // ---- Key figures: value, what it was before, its normal range, six-month line
+  function spark(fig) {
+    var W = 200, H = 44, s = fig.series, ok = s.filter(function (x) { return x != null; });
+    if (ok.length < 2) return '';
+    var lo = Math.min.apply(null, ok.concat(fig.lo != null ? [fig.lo] : [])), hi = Math.max.apply(null, ok.concat(fig.hi != null ? [fig.hi] : []));
+    if (hi === lo) { hi = lo + 1; }
+    var pad = (hi - lo) * .12; lo = Math.max(0, lo - pad); hi += pad;
+    var X = function (i) { return 3 + i * (W - 6) / (s.length - 1); }, Y = function (v) { return H - 3 - (v - lo) * (H - 6) / (hi - lo); };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" aria-hidden="true">';
+    if (fig.lo != null) out += '<rect x="0" width="' + W + '" y="' + Y(fig.hi) + '" height="' + Math.max(1, Y(fig.lo) - Y(fig.hi)) + '" fill="rgba(255,255,255,.08)"/>';
+    var d = '', pen = false;
+    s.forEach(function (v, i) { if (v == null) { pen = false; return; } d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1); pen = true; });
+    out += '<path d="' + d + '" fill="none" stroke="#8FA3AD" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>';
+    var L = s.length - 1;
+    if (s[L] != null) out += '<circle cx="' + X(L) + '" cy="' + Y(s[L]) + '" r="4" fill="var(--brass-hi)" stroke="var(--iron)" stroke-width="2" vector-effect="non-scaling-stroke"/>';
+    s.forEach(function (v, i) {
+      var w = (W - 6) / (s.length - 1);
+      out += '<rect x="' + (X(i) - w / 2) + '" y="0" width="' + w + '" height="' + H + '" fill="transparent" data-tip="' +
+        esc(SNAP.periods[i] + ': ' + fmt(v, fig.f)) + '"/>';
+    });
+    return out + '</svg>';
+  }
+  function figures(m) {
+    var el = $('figs');
+    el.className = 'figs' + (m.figures.length === 4 ? ' n4' : m.figures.length === 5 ? ' n5' : '');
+    $('fignote').textContent = (m.figNote ? m.figNote + ' ' : '') +
+      'Each line is the last 6 months, one point per two weeks; the shaded band is the normal range. Point at a line to read it.';
+    el.innerHTML = m.figures.map(function (f) {
+      var c = moreLess(f.value, f.prev, f.f), cls = !c ? '' : c.d > 0 ? 'up' : c.d < 0 ? 'down' : '';
+      var flag = f.dir === -1 ? '<span class="flag low">Lower than normal</span>' : f.dir === 1 ? '<span class="flag high">Higher than normal</span>' : '';
+      var norm = f.lo != null ? 'Normally ' + range(f.lo, f.hi, f.f) : 'Normal range after a few more periods';
+      if (f.lastYear != null) norm += '. A year ago: ' + fmt(f.lastYear, f.f);
+      return '<div class="fig"><div class="lab"' + (f.key === 'yes' ? ' title="Of the customers quoted in the last 90 days, the share who approved a quote"' : '') + '>' + esc(f.label) + '</div>' +
+        '<div class="val">' + fmt(f.value, f.f) + '</div>' +
+        '<div class="chg"><b class="' + cls + '">' + (c ? arrow(c.d) + esc(c.t) : 'Nothing to compare yet') + '</b></div>' +
+        spark(f) + '<div class="norm">' + flag + esc(norm) + '</div></div>';
+    }).join('');
+  }
+
+  // ---- The last 6 months: one measure at a time, a column per two weeks
+  var trendKey = null, trendModel = null, trendW = 0;
+  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) trend(trendModel); });
+  function short(p) { return String(p || '').split(' – ')[0]; }
+  function ticks(max) {
+    var raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))), r = raw / mag;
+    var step = (r <= 1 ? 1 : r <= 2 ? 2 : r <= 2.5 ? 2.5 : r <= 5 ? 5 : 10) * mag, out = [];
+    for (var v = 0; v <= max + step * .001; v += step) out.push(v);
+    if (out[out.length - 1] < max) out.push(out[out.length - 1] + step);
+    return out;
+  }
+  function trend(m) {
+    var figs = m.figures.filter(function (f) { return f.series && f.series.filter(function (x) { return x != null; }).length > 1; });
+    trendModel = m; trendW = window.innerWidth;
+    if (!figs.length) { $('s-trend').style.display = 'none'; return; }
+    $('s-trend').style.display = '';
+    var f = figs.filter(function (x) { return x.key === trendKey; })[0] || figs.filter(function (x) { return x.key === 'approved' || x.key === 'sales'; })[0] || figs[0];
+    trendKey = f.key;
+    $('trend-tabs').innerHTML = figs.map(function (x) {
+      return '<button class="tab" role="tab" data-k="' + x.key + '" aria-selected="' + (x.key === f.key) + '">' + esc(x.label) + '</button>';
+    }).join('');
+    Array.prototype.forEach.call($('trend-tabs').querySelectorAll('.tab'), function (b) {
+      b.addEventListener('click', function () { trendKey = b.getAttribute('data-k'); trend(m); });
+    });
+
+    var s = f.series, n = s.length, L = n - 1, ok = s.filter(function (x) { return x != null; });
+    var top = Math.max.apply(null, ok.concat(f.hi != null ? [f.hi] : []).concat([f.f === 'pct' ? .1 : 1]));
+    var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
+    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520, H = narrow ? 240 : 300, ml = narrow ? 44 : 52, mr = 8, mt = 26, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
+    var Y = function (v) { return mt + ph - ph * v / ymax; };
+    var slot = pw / n, bw = Math.min(40, slot * .62);
+    var X = function (i) { return ml + slot * i + slot / 2; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(f.label + ', last 6 months') + '">';
+    tk.forEach(function (v) {
+      out += '<line x1="' + ml + '" x2="' + (W - mr) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="' + (v ? '#E0E5E4' : '#B9C3C2') + '"/>';
+      out += '<text x="' + (ml - 10) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="12" fill="var(--ink-3)">' + fmt(v, f.f) + '</text>';
+    });
+    if (f.lo != null) {
+      out += '<rect x="' + ml + '" width="' + pw + '" y="' + Y(Math.min(f.hi, ymax)) + '" height="' + Math.max(1, Y(f.lo) - Y(Math.min(f.hi, ymax))) +
+        '" fill="#B98A2E" fill-opacity=".16" data-tip="' + esc('Normal range for now: ' + range(f.lo, f.hi, f.f)) + '"/>';
+      out += '<text x="' + (W - mr - 4) + '" y="' + (Y(Math.min(f.hi, ymax)) - 6) + '" text-anchor="end" font-size="12" fill="#7A5A16">Normal ' + esc(range(f.lo, f.hi, f.f)) + '</text>';
+    }
+    s.forEach(function (v, i) {
+      var last = i === L;
+      if (v != null) {
+        var y = Y(v), h = Math.max(1.5, Y(0) - y);
+        out += '<rect x="' + (X(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
+        if (last) out += '<text x="' + X(i) + '" y="' + (y - 8) + '" text-anchor="end" font-size="14" font-weight="680" fill="var(--ink)">' + fmt(v, f.f) + '</text>';
+      }
+      if ((L - i) % (narrow ? 4 : 2) === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(short(SNAP.periods[i])) + '</text>';
+      out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' +
+        esc((SNAP.periods[i] || '') + ': ' + fmt(v, f.f) + (last ? ' (these two weeks)' : '')) + '"/>';
+    });
+    out += '<text x="' + ml + '" y="' + (H - 4) + '" font-size="11.5" fill="var(--ink-3)">Dates are the first day of each two weeks</text>';
+    $('trend').innerHTML = out + '</svg>';
+
+    var cur = s[L], best = -Infinity, bi = -1, worst = Infinity, wi = -1;
+    s.forEach(function (v, i) { if (v == null) return; if (v > best) { best = v; bi = i; } if (v < worst) { worst = v; wi = i; } });
+    var say = f.label + ', these two weeks: ' + fmt(cur, f.f) + '. ';
+    if (f.lo != null) say += (f.dir < 0 ? 'That is below the normal ' : f.dir > 0 ? 'That is above the normal ' : 'That is within the normal ') + range(f.lo, f.hi, f.f) + '. ';
+    if (bi === L && ok.length > 3) say += 'The best two weeks in 6 months.';
+    else if (wi === L && ok.length > 3) say += 'The lowest two weeks in 6 months.';
+    else if (bi >= 0) say += 'Best in 6 months: ' + fmt(best, f.f) + ' (' + short(SNAP.periods[bi]) + ').';
+    $('trend-say').textContent = say;
+  }
+
+  // ---- Work in hand: money at each step, one stacked bar
+  var PIPE = ['#8FA9C1', '#6488AA', '#3F678C', '#1F3F5F'];
+  function pipe(m) {
+    var p = m.pipeline;
+    if (!p) { $('s-pipe').style.display = 'none'; return; }
+    $('s-pipe').style.display = '';
+    var tot = p.reduce(function (a, x) { return a + x.usd; }, 0);
+    var sold = p.slice(1), soldUsd = sold.reduce(function (a, x) { return a + x.usd; }, 0), soldN = sold.reduce(function (a, x) { return a + x.n; }, 0);
+    var big = sold.slice().sort(function (a, b) { return b.usd - a.usd; })[0];
+    $('pipe-say').textContent = tot ? usd(soldUsd) + ' is sold and not yet invoiced, across ' + num(soldN) + (soldN === 1 ? ' order' : ' orders') + '. ' +
+      (big && big.usd ? 'Most of it is ' + big.label.toLowerCase() + ' (' + usd(big.usd) + '). ' : '') +
+      'Another ' + usd(p[0].usd) + ' is in open quotes' + (p[0].quotes > p[0].n ? ', counting each customer job once at its biggest option' : '') + '.' : 'No open quotes or unfinished orders.';
+    var pq = p[0], why = [];
+    if (pq.chosen) why.push(num(pq.chosen) + (pq.chosen === 1 ? ' option was' : ' options were') + ' left out because the customer approved another');
+    if (pq.extra) why.push(num(pq.extra) + ' smaller ' + (pq.extra === 1 ? 'option is' : 'options are') + ' counted with their biggest one');
+    $('pipe-how').textContent = 'Every order as of today, by where it stands. Bar lengths are dollars. Open quotes are from the last 90 days; quotes for one customer written within ' +
+      (SNAP.targets.optionDays || 14) + ' days of each other are options for one job.' + (why.length ? ' ' + why.join('; ') + '.' : '');
+    if (!tot) { $('pipe').innerHTML = '<div class="empty">Nothing in hand.</div>'; return; }
+    var bar = '<div class="pipe-sum"><span>Open quotes <b>' + usd(p[0].usd) + '</b></span><span>Sold, not yet invoiced <b>' + usd(soldUsd) + '</b></span></div><div class="pipe">' +
+      p.map(function (x, i) {
+        return x.usd > 0 ? '<i style="flex:' + x.usd + ' 1 0;background:' + PIPE[i] + '" data-tip="' + esc(x.label + ': ' + usd(x.usd) + ', ' + num(x.n) + (x.n === 1 ? ' order' : ' orders')) + '"></i>' : '';
+      }).join('') + '</div>';
+    var key = '<div class="pipe-k">' + p.map(function (x, i) {
+      return '<div style="border-color:' + PIPE[i] + '"><div class="l">' + esc(x.label) + '</div><div class="v">' + usd(x.usd) + '</div><div class="s">' +
+        (i === 0 ? num(x.n) + (x.n === 1 ? ' customer job' : ' customer jobs') + (x.quotes > x.n ? ', from ' + num(x.quotes) + ' quotes' : '') : num(x.n) + (x.n === 1 ? ' order' : ' orders')) + (x.usd && tot ? ' · ' + Math.round(100 * x.usd / tot) + '%' : '') + '</div></div>';
+    }).join('') + '</div>';
+    $('pipe').innerHTML = bar + key;
+  }
+
+  // ---- How long orders to chase have waited: $ per reason, split by age
+  var AGE = ['#CDA453', '#B0832F', '#8A631A', '#5A400C'], AGE_L = ['Under 30 days', '30–59 days', '60–89 days', '90 days or more'];
+  function aging(m) {
+    var a = (m.aging || []).filter(function (r) { return r.n.some(function (x) { return x; }); });
+    if (!a.length) return '';
+    a = a.map(function (r) { return { key: r.key, usd: r.usd, n: r.n, t: r.usd.reduce(function (s, x) { return s + x; }, 0) }; })
+      .sort(function (x, y) { return y.t - x.t; });
+    var mx = a[0].t || 1, old = 0, all = 0;
+    a.forEach(function (r) { old += r.usd[2] + r.usd[3]; all += r.t; });
+    return '<div class="ag"><p class="ag-h">' + (all ? Math.round(100 * old / all) + '% of the money has waited 60 days or more.' : '') + '</p>' +
+      '<div class="ag-key">' + AGE_L.map(function (l, i) { return '<span><i style="background:' + AGE[i] + '"></i>' + l + '</span>'; }).join('') + '</div>' +
+      a.map(function (r) {
+        var segs = r.usd.map(function (v, i) {
+          return v > 0 ? '<i style="width:' + (100 * v / mx) + '%;background:' + AGE[i] + '" data-tip="' +
+            esc(REASONS[r.key] + ', ' + AGE_L[i].toLowerCase() + ': ' + usd(v) + ', ' + num(r.n[i]) + (r.n[i] === 1 ? ' order' : ' orders')) + '"></i>' : '';
+        }).join('');
+        var dim = chaseState.reason && chaseState.reason !== r.key;
+        return '<button class="ag-row' + (dim ? ' dim' : '') + '" data-r="' + r.key + '" aria-pressed="' + (chaseState.reason === r.key) + '">' +
+          '<span class="nm">' + esc(REASONS[r.key]) + '</span><span class="st">' + segs + '</span><span class="t">' + usd(r.t) + '</span></button>';
+      }).join('') + '</div>';
+  }
+
+  // ---- What changed approved sales: before → number of jobs → size of jobs → now
+  function bridge(m) {
+    var sec = $('s-bridge'), el = $('bridge');
+    sec.style.display = m.kind === 'online' ? 'none' : '';
+    if (!m.bridge) { $('bridge-say').textContent = m.bridgeNote; el.innerHTML = ''; return; }
+    var b = m.bridge, J = b.jobs, Z = b.size, dj = J.now - J.before;
+    var jobsLabel = dj > 0 ? num(dj) + ' more ' + (dj === 1 ? 'job' : 'jobs') : dj < 0 ? num(-dj) + ' fewer ' + (dj === -1 ? 'job' : 'jobs') : 'Same number of jobs';
+    var sizeLabel = Math.abs(Z.now - Z.before) < 50 ? 'Same size of job' : Z.now > Z.before ? 'Bigger jobs' : 'Smaller jobs';
+    var say = 'Approved sales ' + (b.end >= b.start ? 'rose' : 'fell') + ' from ' + usd(b.start) + ' to ' + usd(b.end) + '. ';
+    var bits = [];
+    if (dj) bits.push(jobsLabel.charAt(0).toLowerCase() + jobsLabel.slice(1) + ' were approved (' + J.now + ' against ' + J.before + '), ' +
+      (J.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(J.effect)));
+    if (Math.abs(Z.effect) >= 50) bits.push('the average job was ' + (Z.now > Z.before ? 'bigger' : 'smaller') + ' (' + usd(Z.now) + ' against ' + usd(Z.before) + '), ' +
+      (Z.effect >= 0 ? 'adding ' : 'taking off ') + usd(Math.abs(Z.effect)));
+    say += bits.length ? bits.join('; ').replace(/^./, function (c) { return c.toUpperCase(); }) + '.' : '';
+    $('bridge-say').textContent = say;
+
+    var W = 760, H = 320, top = 34, base = 240, colW = W / 4, bw = 104;
+    var run = [b.start, b.start + J.effect, b.end];
+    var mx = Math.max.apply(null, run) * 1.1 || 1, mn = Math.min(0, Math.min.apply(null, run));
+    var Y = function (v) { return top + (mx - v) * (base - top) / (mx - mn); };
+    var cx = function (i) { return colW * i + colW / 2; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + esc(say) + '">';
+    out += '<line x1="0" x2="' + W + '" y1="' + Y(0) + '" y2="' + Y(0) + '" stroke="#C2CBCA"/>';
+    function col(i, from, to, fill, value, label, detail, tip) {
+      var y = Math.min(Y(from), Y(to)), h = Math.max(2, Math.abs(Y(to) - Y(from)));
+      out += '<rect x="' + (cx(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="4" fill="' + fill + '" data-tip="' + esc(tip) + '"/>';
+      out += '<text x="' + cx(i) + '" y="' + (y - 10) + '" text-anchor="middle" font-size="18" font-weight="640" fill="var(--ink)">' + esc(value) + '</text>';
+      out += '<text x="' + cx(i) + '" y="' + (base + 30) + '" text-anchor="middle" font-size="14.5" font-weight="620" fill="var(--ink)">' + esc(label) + '</text>';
+      out += '<text x="' + cx(i) + '" y="' + (base + 51) + '" text-anchor="middle" font-size="13" fill="var(--ink-3)">' + esc(detail) + '</text>';
+    }
+    function link(i, v) { out += '<line x1="' + (cx(i) + bw / 2) + '" x2="' + (cx(i + 1) - bw / 2) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#97A6AD" stroke-dasharray="3 3"/>'; }
+    var j1 = b.start + J.effect;
+    col(0, 0, b.start, 'var(--steel)', usd(b.start), 'The two weeks before', J.before + ' jobs, ' + usd(Z.before) + ' each', 'The two weeks before: ' + usd(b.start));
+    link(0, b.start);
+    col(1, b.start, j1, J.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(J.effect), jobsLabel, J.now + ' jobs against ' + J.before,
+      jobsLabel + ': ' + signed(J.effect));
+    link(1, j1);
+    col(2, j1, b.end, Z.effect >= 0 ? 'var(--good)' : 'var(--bad)', signed(Z.effect), sizeLabel, usd(Z.now) + ' against ' + usd(Z.before),
+      sizeLabel + ' (average ' + usd(Z.now) + ' against ' + usd(Z.before) + '): ' + signed(Z.effect));
+    link(2, b.end);
+    col(3, 0, b.end, 'var(--bar)', usd(b.end), 'These two weeks', J.now + ' jobs, ' + usd(Z.now) + ' each', 'These two weeks: ' + usd(b.end));
+    el.innerHTML = '<div class="plot wf">' + out + '</svg></div>';
+  }
+
+  // ---- Approved sales by store / rep: two bars each, plus quotes against normal
+  function breakdown(m) {
+    var sec = $('s-break');
+    if (!m.breakdown || !m.breakdown.rows.length) { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    var rows = m.breakdown.rows, isStore = m.breakdown.by === 'by store';
+    $('break-key-q').style.display = rows.some(function (r) { return r.lo != null; }) ? '' : 'none';
+    $('break-title').textContent = 'Approved sales ' + m.breakdown.by;
+    var top = rows[0], say = '';
+    if (rows.length > 1 && top.cur > 0) say = top.name + ' approved the most: ' + usd(top.cur) + '. ';
+    else if (rows.length === 1) say = top.name + ' approved ' + usd(top.cur) + ', against ' + usd(top.prev) + ' ' + BEFORE + '. ';
+    var drops = rows.filter(function (r) { return r.prev - r.cur > 0; }).sort(function (a, b) { return (b.prev - b.cur) - (a.prev - a.cur); });
+    if (rows.length > 1 && drops.length) say += 'Biggest drop: ' + drops[0].name + ', down ' + usd(drops[0].prev - drops[0].cur) + '. ';
+    var low = rows.filter(function (r) { return r.dir === -1; }).map(function (r) { return r.name; });
+    if (low.length) say += 'Fewer quotes than normal: ' + list(low) + '.';
+    else if (rows.some(function (r) { return r.dir != null; })) say += (isStore ? 'Every store' : 'Everyone') + ' had a normal number of quotes or more.';
+    if (m.others && m.others.dir != null) {
+      say += ' The other showrooms were ' + ['below', 'within', 'above'][m.others.dir + 1] + ' their normal (' + num(m.others.n) + ' quotes, normally ' +
+        range(m.others.lo, m.others.hi, 'n') + ')' + (m.others.dir >= 0 && m.headline.slow === -1 ? ', so it was not the whole market.' : '.');
+    }
+    $('break-say').textContent = say;
+    var mx = Math.max.apply(null, rows.map(function (r) { return Math.max(r.cur, r.prev); }).concat([1]));
+    var qx = Math.max.apply(null, rows.map(function (r) { return Math.max(r.quotes, r.hi || 0); }).concat([1])) * 1.08;
+    function dot(r) {
+      var P = function (v) { return Math.max(0, Math.min(100, 100 * v / qx)); };
+      var tip = r.name + ': ' + num(r.quotes) + (r.quotes === 1 ? ' quote' : ' quotes') + (r.lo == null ? '' : ', normally ' + range(r.lo, r.hi, 'n'));
+      return '<div class="rd" data-tip="' + esc(tip) + '"><span class="ax"></span>' +
+        (r.lo == null ? '' : '<span class="band" style="left:' + P(r.lo) + '%;width:' + Math.max(1, P(r.hi) - P(r.lo)) + '%"></span>') +
+        '<span class="dot ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '" style="left:' + P(r.quotes) + '%"></span></div>';
+    }
+    $('break').innerHTML = '<div class="plot"><div class="rows">' + rows.map(function (r) {
+      var q = num(r.quotes) + (r.quotes === 1 ? ' quote' : ' quotes');
+      var usual = r.lo == null ? '' : 'normally ' + range(r.lo, r.hi, 'n');
+      return '<div class="row brk"><div class="nm" title="' + esc(r.name) + '">' + esc(r.name) + '</div>' +
+        '<div class="pair">' +
+        '<div class="ln" data-tip="' + esc(r.name + ', these two weeks: ' + usd(r.cur)) + '"><i class="now" style="width:' + (100 * r.cur / mx) + '%"></i><span>' + usd(r.cur) + '</span></div>' +
+        '<div class="ln" data-tip="' + esc(r.name + ', ' + BEFORE + ': ' + usd(r.prev)) + '"><i class="was" style="width:' + (100 * r.prev / mx) + '%"></i><span class="dim">' + usd(r.prev) + '</span></div></div>' +
+        '<div class="q"><span class="qn"><b>' + num(r.quotes) + '</b>' + (r.quotes === 1 ? ' quote' : ' quotes') + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
+        (r.dir < 0 ? 'Fewer than normal (' + range(r.lo, r.hi, 'n') + ')' : r.dir > 0 ? 'More than normal (' + range(r.lo, r.hi, 'n') + ')' : esc(usual)) + '</span></div></div>';
+    }).join('') + '</div></div>';
+  }
+
+  // ---- How long jobs take
+  function steps(m) {
+    var late = m.steps.filter(function (s) { return s.goal && s.median != null && s.median > s.goal; });
+    var withGoal = m.steps.filter(function (s) { return s.goal && s.median != null; });
+    $('steps-say').textContent = late.length
+      ? late.map(function (s) { return s.label + ' is taking ' + s.median + ' days, over the ' + s.goal + '-day goal'; }).join('. ') + '.'
+      : withGoal.length ? 'Every step with a goal is within it.' : 'Not enough finished jobs yet to say.';
+    var mx = Math.max.apply(null, m.steps.map(function (s) { return Math.max(s.median || 0, s.goal || 0); }).concat([1])) * 1.1;
+    $('steps').innerHTML = '<div class="plot steps"><div class="rows">' + m.steps.map(function (s) {
+      var over = s.goal && s.median != null && s.median > s.goal;
+      var info = s.goal ? 'goal ' + s.goal + ' days' + (s.onTime == null ? '' : ', ' + Math.round(100 * s.onTime) + '% of jobs within it') : 'no goal set';
+      info += ' (' + num(s.n) + (s.n === 1 ? ' job)' : ' jobs)');
+      if (s.note) info += '. ' + s.note;
+      return '<div class="row"><div class="nm" title="' + esc(s.label) + '">' + esc(s.label) + '</div>' +
+        '<div class="track" data-tip="' + esc(s.label + ': typically ' + (s.median == null ? 'no jobs yet' : s.median + ' days') + (s.goal ? ', goal ' + s.goal + ' days' : '')) + '">' +
+        (s.median == null ? '' : '<div class="fill' + (over ? ' late' : '') + '" style="width:' + (100 * s.median / mx) + '%"></div>') +
+        (s.goal ? '<div class="goal" style="left:' + (100 * s.goal / mx) + '%"></div>' : '') + '</div>' +
+        '<div class="num"><b>' + (s.median == null ? '—' : s.median + (s.median === 1 ? ' day' : ' days')) + '</b><small>' + esc(info) + '</small></div></div>';
+    }).join('') + '</div></div>';
+  }
+
+  // ---- Orders to chase
+  var chaseState = { reason: null, all: false };
+  function chase(m) {
+    var c = m.chase;
+    $('chase-say').textContent = c.n ? num(c.n) + (c.n === 1 ? ' order' : ' orders') + ' worth ' + usd(c.usd) + ' as of ' + SNAP.asOf + '.' + (c.groups.length ? ' The biggest pile: ' + REASONS[c.groups.slice().sort(function (a, b) { return b.usd - a.usd; })[0].key].toLowerCase() + '.' : '')
+      : 'Nothing overdue as of ' + SNAP.asOf + '.';
+    if (!c.n) { $('chase').innerHTML = '<div class="empty">Nothing is waiting on anyone. Pick another store or team to check theirs.</div>'; return; }
+    var rows = c.rows.filter(function (r) { return !chaseState.reason || r.reason === chaseState.reason; });
+    var shown = chaseState.all ? rows : rows.slice(0, 15);
+    var mx = Math.max.apply(null, c.rows.map(function (r) { return r.usd; }).concat([1]));
+    var wide = m.kind === 'whole' || m.name === 'All showrooms';
+    var chips = '<div class="chips" role="group" aria-label="Filter by reason"><button class="chip" data-r="" aria-pressed="' + !chaseState.reason + '">All<b>' + num(c.n) + '</b></button>' +
+      c.groups.map(function (g) {
+        return '<button class="chip" data-r="' + g.key + '" aria-pressed="' + (chaseState.reason === g.key) + '" title="' + esc(REASON_LONG[g.key] + ', ' + usd(g.usd)) + '">' +
+          esc(REASONS[g.key]) + '<b>' + num(g.n) + '</b></button>';
+      }).join('') + '</div>';
+    var table = '<table><thead><tr><th>Customer</th>' + (wide ? '<th class="hide-s">Store</th>' : '') + '<th class="hide-s">Sales rep</th><th>Why</th><th>Waiting</th><th class="r">Value</th></tr></thead><tbody>' +
+      shown.map(function (r) {
+        return '<tr><td class="c"><b>' + to('customer', r.cid, esc(r.customer), 'Open ' + r.customer + ' in Striven') + '</b><span class="sub">' +
+          to('order', r.id, 'SO ' + esc(r.so) + '<span class="ext" aria-hidden="true"> ↗</span>', 'Open sales order ' + r.so + ' in Striven') + '</span></td>' +
+          (wide ? '<td class="hide-s">' + esc(r.store) + '</td>' : '') + '<td class="hide-s">' + esc(r.rep) + '</td>' +
+          '<td title="' + esc(REASON_LONG[r.reason]) + '">' + esc(REASONS[r.reason]) + '</td>' +
+          '<td class="days' + (r.days > 60 ? ' old' : '') + '">' + (r.days == null ? '—' : num(r.days) + ' days') + '</td>' +
+          '<td class="r v"><div class="vbar"><i style="width:' + Math.max(2, 110 * r.usd / mx) + 'px"></i><span>' + usd(r.usd) + '</span></div></td></tr>';
+      }).join('') + '</tbody></table>';
+    var hidden = rows.length - shown.length, beyond = (chaseState.reason ? (c.groups.filter(function (g) { return g.key === chaseState.reason; })[0] || {}).n : c.n) - rows.length;
+    var more = hidden > 0 ? '<button class="more" id="more">Show all ' + num(rows.length) + '</button>' : '';
+    if (beyond > 0 && (chaseState.all || hidden <= 0)) more += '<p class="sub">The ' + num(beyond) + ' smallest are not listed.</p>';
+    $('chase').innerHTML = aging(m) + chips + table + more;
+    Array.prototype.forEach.call(document.querySelectorAll('#chase .chip, #chase .ag-row'), function (b) {
+      b.addEventListener('click', function () {
+        var r = b.getAttribute('data-r') || null;
+        chaseState.reason = b.classList.contains('ag-row') && chaseState.reason === r ? null : r; chaseState.all = false; chase(m);
+      });
+    });
+    if ($('more')) $('more').addEventListener('click', function () { chaseState.all = true; chase(m); });
+  }
+
+  // ---- Page
+  function render(name) {
+    var m = SNAP.models[name];
+    if (!m) return;
+    chaseState = { reason: null, all: false };
+    $('period').textContent = SNAP.cur + ', against ' + SNAP.prev;
+    var tone = m.headline.slow === -1 ? 'slow' : m.headline.slow === 1 ? 'busy' : '';
+    $('title').innerHTML = esc(m.headline.title.replace(/\\.$/, '')) + '<span class="tone ' + tone + '" aria-hidden="true"></span>';
+    $('lede').textContent = m.headline.text;
+    document.title = name + ' | Sales Snapshot';
+    figures(m); trend(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+  }
+  var sel = $('view');
+  sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
+  sel.value = SNAP.start || SNAP.views[0];
+  sel.addEventListener('change', function () {
+    render(sel.value);
+    try { google.script.history.replace(null, { view: sel.value }); } catch (e) { /* not inside Apps Script */ }
+  });
+  if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Click a customer or SO number to open it in Striven.';
+  $('stamp').textContent = 'Updated ' + SNAP.updated + '. Version ' + SNAP.version + '.';
+  render(sel.value);
+
+  // ---- One tooltip for every chart
+  var tip = $('tip');
+  document.addEventListener('mousemove', function (e) {
+    var t = e.target.closest ? e.target.closest('[data-tip]') : null;
+    if (!t) { tip.className = ''; return; }
+    tip.textContent = t.getAttribute('data-tip');
+    tip.className = 'on';
+    var x = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8), y = e.clientY + 16;
+    if (y + tip.offsetHeight > window.innerHeight - 8) y = e.clientY - tip.offsetHeight - 12;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  });
+})();
+</script>
+</body>
+</html>
+`;
