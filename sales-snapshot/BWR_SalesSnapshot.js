@@ -32,7 +32,7 @@
  *   bwrCheckStrivenLinks() Says whether SO numbers and customer names link to Striven, and why not.
  *   bwrReportProbe()      Reads one row of each report and logs which columns were recognised.
  *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
- *   bwrSetupTargets()     Creates the BWR_TARGETS tab (store × month rows to fill in). Safe to run again: adds missing rows only.
+ *   bwrSetupTargets()     Optional. Sets up BWR_TARGETS: one row per store per year, for an annual target or another growth %.
  *   doGet()               Serves the page (used by the web app deployment).
  *
  * Script Properties
@@ -82,9 +82,15 @@
  * Created to In Progress (when Striven gives that date) to the service task Done to Fully Invoiced, and every task type
  * (install, delivery, service, go-back) is read from BWR_JOB_TASKS. Open sales orders are shown by age (under 30, 30–59,
  * 60–89, 90–179, 180 days or more), by status, store or SO Type, with every open quote counted, not only the last 90
- * days. Store targets: monthly targets for Approved SO Total in a new Hub tab BWR_TARGETS (run bwrSetupTargets() once),
- * shown as month-to-date against target with the projected month end, and as a line in the monthly trend.
+ * days. Store targets for Approved SO Total: each month's target is the same month last year + 10% (TARGET_GROWTH), with
+ * nothing to fill in. An annual target per store can be set in the Hub tab BWR_TARGETS (bwrSetupTargets()): it is spread
+ * over the 12 months in last year's monthly pattern. Shown as month-to-date against target with the projected month end,
+ * the year so far, and as a line in the monthly trend.
  * The page works on phones and tablets (tap a chart to read it).
+ *
+ * Version 9.1 (2026-12-15) — targets need no typing: each store's monthly target is the same month last year + 10%.
+ * BWR_TARGETS is optional and per year (Store | Year | Annual target | Growth %); an annual target is spread over the
+ * months in last year's pattern. Target cards show the year so far once every month of the year has a target.
  *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
@@ -94,7 +100,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.0.0 · 2026-12-15';
+const BWR_VERSION = '9.1.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -123,6 +129,7 @@ const BWR = {
   AGE_BANDS: [30, 60, 90, 180],    // open sales orders: under 30, 30–59, 60–89, 90–179, 180 days or more
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
+  TARGET_GROWTH: 0.10,             // Automatic target: the same month last year + 10% (per store, Approved SO Total)
   SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
@@ -152,7 +159,7 @@ const BWR = {
 };
 
 // BWR_TARGETS: one row per store (or Service, or the online store) and month. Sales Rep is kept blank for now.
-const BWR_TARGET_COLS = ['Store', 'Month (yyyy-MM)', 'Target: Approved SO Total ($)', 'Sales Rep (later)'];
+const BWR_TARGET_COLS = ['Store', 'Year', 'Annual target: Approved SO Total ($)', 'Growth on last year (%)', 'Last year, for reference ($)'];
 
 // Sheet columns. Some are no longer read; they stay so existing sheets keep their column positions.
 const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'CustomerId', 'Customer', 'Total',
@@ -171,7 +178,6 @@ function bwrSetup() {
   bwrEnsureSheet_(ss, BWR.SHEETS.tasks, BWR_TASK_COLS);
   bwrEnsureSheet_(ss, BWR.SHEETS.state, ['Key', 'Value']);
   bwrEnsureSheet_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS);
-  bwrEnsureSheet_(ss, BWR.SHEETS.targets, BWR_TARGET_COLS);
   ScriptApp.getProjectTriggers()
     .filter(t => ['bwrSync', 'bwrSyncFromReports', 'bwrWeeklyCheck', 'bwrOnDashboardEdit'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
@@ -228,30 +234,48 @@ function bwrCheckStrivenLinks() {
   });
 }
 /**
- * Creates the BWR_TARGETS tab if needed and adds a row for every store (and Service, and online) for this month and the
- * next 12, with the target left blank for you to fill in. Rows already there are left as they are. Writes nothing else.
- * Columns: Store | Month (yyyy-MM) | Target (Approved SO Total, $) | Sales Rep (leave blank: kept for targets per rep later).
+ * Optional: targets come by themselves (same month last year + TARGET_GROWTH). Run this only to set an annual target or a
+ * different growth % for a store. It lays out BWR_TARGETS with one row per store for this year and next year:
+ *   Store | Year | Annual target ($) | Growth on last year (%) | Last year, for reference ($)
+ * Leave C and D blank for the automatic +10%. Fill C for an annual target (spread over the months in last year's pattern),
+ * or D for another growth %. Column E is refreshed every time this runs. Rows already there keep what you typed.
+ * A tab in the old month-by-month layout (v9.0) is replaced; if any of its targets were filled in it is kept, renamed.
  */
 function bwrSetupTargets() {
   const ss = SpreadsheetApp.openById(BWR.SHEET_ID);
-  const sh = bwrEnsureSheet_(ss, BWR.SHEETS.targets, BWR_TARGET_COLS);
-  const have = {};
-  bwrReadTargets_(ss).forEach(t => { have[t.store + '|' + t.month + '|' + t.rep] = true; });
-  const inputs = bwrLoadModelInputs_(ss);
-  const units = {};
-  bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts).forEach(o => { if (o.Unit !== 'Unassigned') units[o.Unit] = true; });
-  const first = bwrToday_().slice(0, 7) + '-01', add = [];
-  for (let i = 0; i < 13; i++) {
-    const month = bwrAddMonths_(first, i).slice(0, 7);
-    Object.keys(units).sort().forEach(u => { if (!have[u + '|' + month + '|']) add.push([u, month, '', '']); });
+  let sh = ss.getSheetByName(BWR.SHEETS.targets);
+  if (sh && sh.getLastRow() >= 1 && String(sh.getRange(1, 2).getValue()).indexOf('Month') === 0) {
+    const used = sh.getLastRow() > 1 && sh.getRange(2, 3, sh.getLastRow() - 1, 1).getValues().some(r => r[0] !== '' && r[0] !== null);
+    if (used) sh.setName(BWR.SHEETS.targets + ' (old, by month)'); else ss.deleteSheet(sh);
+    Logger.log('BWR_TARGETS: the old month-by-month tab was ' + (used ? 'renamed, as some targets were filled in.' : 'removed (it was empty).'));
   }
+  sh = bwrEnsureSheet_(ss, BWR.SHEETS.targets, BWR_TARGET_COLS);
+  const inputs = bwrLoadModelInputs_(ss);
+  const byUnit = {};
+  bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts).forEach(o => {
+    if (o.Unit === 'Unassigned' || !o.ApprovedDate) return;
+    const y = o.ApprovedDate.slice(0, 4), u = (byUnit[o.Unit] = byUnit[o.Unit] || {});
+    u[y] = (u[y] || 0) + o.Total;
+  });
+  const year = +bwrToday_().slice(0, 4), units = Object.keys(byUnit).sort();
+  const last = sh.getLastRow(), have = {};
+  const vals = last > 1 ? sh.getRange(2, 1, last - 1, BWR_TARGET_COLS.length).getValues() : [];
+  vals.forEach((r, i) => { have[String(r[0]).trim() + '|' + String(r[1]).trim()] = i; });
+  const add = [];
+  units.forEach(u => [year, year + 1].forEach(y => {
+    const ref = Math.round((byUnit[u] || {})[y - 1] || 0), k = have[u + '|' + y];
+    if (k === undefined) add.push([u, String(y), '', '', ref]); else vals[k][4] = ref;
+  }));
+  if (vals.length) sh.getRange(2, 5, vals.length, 1).setValues(vals.map(r => [r[4]]));
   if (add.length) {
     const rng = sh.getRange(sh.getLastRow() + 1, 1, add.length, BWR_TARGET_COLS.length);
     rng.setNumberFormat('@');
     rng.setValues(add);
-    sh.getRange(2, 3, sh.getLastRow() - 1, 1).setNumberFormat('#,##0');
   }
-  Logger.log('BWR_TARGETS: added ' + add.length + ' rows (' + Object.keys(units).sort().join(', ') + '). Fill in column C, then run bwrRefreshSnapshot().');
+  const n = sh.getLastRow() - 1;
+  if (n > 0) { sh.getRange(2, 3, n, 1).setNumberFormat('#,##0'); sh.getRange(2, 4, n, 1).setNumberFormat('0'); sh.getRange(2, 5, n, 1).setNumberFormat('#,##0'); }
+  Logger.log('BWR_TARGETS: ' + add.length + ' rows added (' + units.join(', ') + '). Optional: blank = same month last year + ' +
+    Math.round(100 * BWR.TARGET_GROWTH) + '%. Column E counts only what the Hub holds (from ' + (inputs.opts.scanStart || 'its first sync') + ').');
 }
 
 /** Old name, kept so existing habits and links to it keep working. */
@@ -628,9 +652,9 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   const ctx = { periods: periods, cur: cur, prev: periods[periods.length - 2], asOf: asOf, lastYear: lastYear.from >= dataFrom ? lastYear : null,
     actions: bwrActionMap_(all, asOf), maxItems: opts.maxItems || BWR.MAX_ITEMS_PAGE };
   ctx.months = bwrMonths_(asOf, dataFrom);
-  ctx.targets = bwrTargetIndex_(inputs.targets || []);
   ctx.unitRows = {};
   all.forEach(o => { (ctx.unitRows[o.Unit] = ctx.unitRows[o.Unit] || []).push(o); });
+  ctx.targets = bwrTargetPlan_(inputs.targets || [], ctx.unitRows, dataFrom, asOf);
   const views = bwrViews_(all);
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
@@ -693,21 +717,52 @@ function bwrOpenOrders_(rows, asOf) {
   return out;
 }
 
-/** BWR_TARGETS rows -> {unit: {'yyyy-MM': target $}} (store-level rows only; rows with a Sales Rep are for later). */
-function bwrTargetIndex_(list) {
-  const idx = {};
-  list.forEach(t => { if (!t.rep && t.store && t.month && t.target > 0) (idx[t.store] = idx[t.store] || {})[t.month] = (idx[t.store][t.month] || 0) + t.target; });
-  return idx;
+/**
+ * The target for every store and month: {unit: {'yyyy-MM': {usd, auto}}}. For each store and year:
+ *  - an annual target in BWR_TARGETS is spread over the 12 months in last year's monthly pattern (evenly when the Hub
+ *    does not hold all of last year for that store);
+ *  - otherwise each month is the same month last year x (1 + growth), growth from BWR_TARGETS or TARGET_GROWTH. A month
+ *    the Hub has no data for last year gets no target.
+ * Months covered: the year before this one to the year after.
+ */
+function bwrTargetPlan_(list, unitRows, dataFrom, asOf) {
+  const set = {};
+  list.forEach(t => { set[t.store + '|' + t.year] = t; });
+  const year = +asOf.slice(0, 4), out = {};
+  const hasMonth = ym => dataFrom <= bwrAddDays_(ym + '-01', 7);
+  Object.keys(unitRows).forEach(u => {
+    if (u === 'Unassigned') return;
+    const act = {};
+    unitRows[u].forEach(o => { if (o.ApprovedDate) { const k = o.ApprovedDate.slice(0, 7); act[k] = (act[k] || 0) + o.Total; } });
+    const plan = {};
+    for (let y = year - 1; y <= year + 1; y++) {
+      const t = set[u + '|' + y] || {}, mos = [];
+      for (let m = 1; m <= 12; m++) mos.push(('0' + m).slice(-2));
+      if (t.annual > 0) {
+        const fullLy = mos.every(m => hasMonth((y - 1) + '-' + m)), lyTot = mos.reduce((sum, m) => sum + (act[(y - 1) + '-' + m] || 0), 0);
+        mos.forEach(m => { plan[y + '-' + m] = { usd: t.annual * (fullLy && lyTot > 0 ? (act[(y - 1) + '-' + m] || 0) / lyTot : 1 / 12), auto: false }; });
+      } else {
+        const g = t.growth !== null && t.growth !== undefined ? t.growth : BWR.TARGET_GROWTH;
+        mos.forEach(m => {
+          const ly = (y - 1) + '-' + m;
+          if (hasMonth(ly) && act[ly] > 0) plan[y + '-' + m] = { usd: act[ly] * (1 + g), auto: !t.store || t.growth === null, growth: g };
+        });
+      }
+    }
+    if (Object.keys(plan).length) out[u] = plan;
+  });
+  return out;
 }
 
-/** Reads BWR_TARGETS: [{store, month: 'yyyy-MM', target, rep}]. Missing tab = no targets. */
+/** Reads BWR_TARGETS: [{store, year, annual, growth}] (growth as a fraction, null when blank). The old month layout reads as none. */
 function bwrReadTargets_(ss) {
   const sh = ss.getSheetByName(BWR.SHEETS.targets);
-  if (!sh || sh.getLastRow() < 2) return [];
-  return sh.getRange(2, 1, sh.getLastRow() - 1, BWR_TARGET_COLS.length).getValues().map(r => {
-    const m = bwrIsDate_(r[1]) ? bwrDay_(r[1]).slice(0, 7) : String(r[1] || '').trim().slice(0, 7);
-    return { store: String(r[0] || '').trim(), month: /^\d{4}-\d{2}$/.test(m) ? m : '', target: bwrRMoney_(r[2]), rep: String(r[3] || '').trim() };
-  }).filter(t => t.store && t.month);
+  if (!sh || sh.getLastRow() < 2 || String(sh.getRange(1, 2).getValue()).indexOf('Month') === 0) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues().map(r => {
+    const y = parseInt(String(r[1]).trim().slice(0, 4), 10), g = String(r[3]).replace('%', '').trim();
+    return { store: String(r[0] || '').trim(), year: y >= 2000 && y < 2100 ? y : 0, annual: bwrRMoney_(r[2]),
+      growth: g === '' || isNaN(+g) ? null : +g / 100 };
+  }).filter(t => t.store && t.year);
 }
 
 /** The views in the picker: Whole company, All showrooms, each store, Service, Online. */
@@ -920,17 +975,25 @@ function bwrBuildView_(v, ctx) {
   const withTarget = units.filter(u => ctx.targets[u]);
   const monthTarget = ctx.months.map(mo => {
     const key = mo.from.slice(0, 7);
-    const t = withTarget.reduce((sum, u) => sum + (ctx.targets[u][key] || 0), 0);
-    return t > 0 ? (mo.partial ? t : t) : null;
+    // A month shows a target only when every store that sold in it has one, so a part never reads as the whole.
+    const sold = units.filter(u => u !== 'Unassigned' && (ctx.unitRows[u] || []).some(o => o.ApprovedDate && o.ApprovedDate.slice(0, 7) === key));
+    if (!sold.length || sold.some(u => !(ctx.targets[u] && ctx.targets[u][key]))) return null;
+    const t = sold.reduce((sum, u) => sum + ctx.targets[u][key].usd, 0);
+    return t > 0 ? Math.round(t) : null;
   });
   if (withTarget.length) monthly.forEach(r => { if (r.key === 'approved') r.target = monthTarget; });
   const curMonth = ctx.months[ctx.months.length - 1];
-  const targets = { month: curMonth.label.replace(/ \(.*$/, ''), units: withTarget.map(u => bwrTargetStatus_(u, ctx.unitRows[u] || [], ctx.targets[u], curMonth))
-    .filter(Boolean).sort((a2, b2) => a2.name.localeCompare(b2.name)), missing: units.filter(u => !ctx.targets[u] && u !== 'Unassigned').sort() };
+  const curKey = curMonth.from.slice(0, 7);
+  const targets = { month: curMonth.label.replace(/ \(.*$/, ''), year: curKey.slice(0, 4), growth: BWR.TARGET_GROWTH,
+    units: withTarget.map(u => bwrTargetStatus_(u, ctx.unitRows[u] || [], ctx.targets[u], curMonth)).filter(Boolean).sort((a2, b2) => a2.name.localeCompare(b2.name)),
+    missing: units.filter(u => u !== 'Unassigned' && !(ctx.targets[u] && ctx.targets[u][curKey])).sort() };
   if (targets.units.length > 1) {
     const tot = { name: 'All together', target: 0, mtd: 0, days: targets.units[0].days, elapsed: targets.units[0].elapsed, daily: [] };
     targets.units.forEach(u => { tot.target += u.target; tot.mtd += u.mtd; u.daily.forEach((x, i) => { tot.daily[i] = (tot.daily[i] || 0) + x; }); });
     targets.total = bwrTargetVerdict_(tot);
+    const ys = targets.units.map(u => u.ytd).filter(Boolean);
+    if (ys.length === targets.units.length) targets.total.ytd = { target: ys.reduce((x, y) => x + y.target, 0), actual: ys.reduce((x, y) => x + y.actual, 0),
+      full: ys.reduce((x, y) => x + y.full, 0), months: ys[0].months };
   }
 
   // ---- Headline: the verdict, then two short sentences
@@ -965,15 +1028,30 @@ function bwrBuildView_(v, ctx) {
 
 /** One store's month to date against its target: cumulative Approved SO Total per day, the pace and the verdict. */
 function bwrTargetStatus_(unit, rows, byMonth, mo) {
-  const target = byMonth[mo.from.slice(0, 7)];
-  if (!target) return null;
+  const tm = byMonth[mo.from.slice(0, 7)];
+  if (!tm) return null;
+  const target = Math.round(tm.usd);
   const end = bwrAddDays_(bwrAddMonths_(mo.from, 1), -1), days = bwrDaysBetween_(mo.from, end) + 1;
   const elapsed = bwrDaysBetween_(mo.from, mo.to) + 1, perDay = [];
   for (let i = 0; i < elapsed; i++) perDay.push(0);
   rows.forEach(o => { if (bwrIn_(o.ApprovedDate, mo)) perDay[bwrDaysBetween_(mo.from, o.ApprovedDate)] += o.Total; });
   const daily = [];
   perDay.reduce((sum, x, i) => (daily[i] = sum + x), 0);
-  return bwrTargetVerdict_({ name: unit, target: target, mtd: daily[daily.length - 1] || 0, days: days, elapsed: elapsed, daily: daily });
+  // The year so far: shown only when every month of the year has a target (the months before this one in full, plus this
+  // month's target to date at an even pace).
+  const y = mo.from.slice(0, 4), m = +mo.from.slice(5, 7);
+  let ytd = null, full = 0, ok2 = true;
+  for (let i = 1; i <= 12; i++) { const t = byMonth[y + '-' + ('0' + i).slice(-2)]; if (!t) { ok2 = false; break; } full += t.usd; }
+  if (ok2) {
+    const from = y + '-01-01';
+    let tgt = 0, act = 0;
+    for (let i = 1; i < m; i++) tgt += byMonth[y + '-' + ('0' + i).slice(-2)].usd;
+    tgt += target * elapsed / days;
+    rows.forEach(o => { if (o.ApprovedDate && o.ApprovedDate >= from && o.ApprovedDate <= mo.to) act += o.Total; });
+    ytd = { target: Math.round(tgt), actual: Math.round(act), full: Math.round(full), months: m };
+  }
+  return bwrTargetVerdict_({ name: unit, target: target, mtd: daily[daily.length - 1] || 0, days: days, elapsed: elapsed, daily: daily,
+    auto: tm.auto, growth: tm.growth, ytd: ytd });
 }
 /** Adds the pace to a {target, mtd, days, elapsed}: projected month end, the gap, and Ahead / On target / Behind. */
 function bwrTargetVerdict_(t) {
@@ -2701,9 +2779,10 @@ var SNAP = __SNAPSHOT_JSON__;
     sec.style.display = '';
     $('targets-title').textContent = (m.openFilter && m.openFilter.store ? 'Target' : 'Store targets') + ', ' + t.month;
     if (!t.units.length) {
-      $('targets-say').textContent = 'No targets set for ' + t.month + ' yet.';
-      $('targets-how').textContent = 'Run bwrSetupTargets() once in the script editor: it adds a row per store and month to the Hub tab BWR_TARGETS. Fill in the target for the Approved SO Total, then run bwrRefreshSnapshot().';
-      $('targets').innerHTML = '<div class="plot empty">Targets show here once BWR_TARGETS has them.</div>';
+      $('targets-say').textContent = 'No target for ' + t.month + ' yet.';
+      $('targets-how').textContent = 'Each month’s target is the same month last year + ' + Math.round(100 * t.growth) + '%, and the Hub has no data for ' +
+        t.month.replace(/\d{4}$/, function (y) { return y - 1; }) + '. An annual target per store can be set in the Hub tab BWR_TARGETS (run bwrSetupTargets()).';
+      $('targets').innerHTML = '<div class="plot empty">Targets show here once the Hub holds the same month last year.</div>';
       return;
     }
     var u0 = t.units[0], ok2 = t.units.filter(function (u) { return u.status !== 'behind'; }), behind = t.units.filter(function (u) { return u.status === 'behind'; });
@@ -2711,13 +2790,16 @@ var SNAP = __SNAPSHOT_JSON__;
       : num(ok2.length) + ' of ' + num(t.units.length) + ' are on target or ahead after ' + u0.elapsed + ' of ' + u0.days + ' days.' + (behind.length ? ' Behind: ' + list(behind.map(function (u) { return u.name; })) + '.' : '');
     if (t.total) say += ' All together: ' + usd(t.total.mtd) + ' of ' + usd(t.total.target) + ', on pace for ' + usd(t.total.projected) + '.';
     $('targets-say').textContent = say;
-    $('targets-how').textContent = 'Approved SO Total from the 1st of the month to the last sync, against the month’s target in the Hub tab BWR_TARGETS. ' +
+    var allAuto = t.units.every(function (u) { return u.auto; });
+    $('targets-how').textContent = 'Approved SO Total from the 1st of the month to the last sync. ' + (allAuto ? 'Target = the same month last year + ' + Math.round(100 * t.growth) + '%. '
+      : 'Target = the annual target in the Hub tab BWR_TARGETS spread in last year’s monthly pattern, or else the same month last year + ' + Math.round(100 * t.growth) + '%. ') +
       'On target = on pace to finish within ±' + Math.round(100 * (SNAP.targetBand || .05)) + '% of the target.' + (t.missing.length ? ' No target set for ' + list(t.missing) + '.' : '');
     var cards = (t.total ? [t.total] : []).concat(t.units);
     $('targets').innerHTML = '<div class="tgrid">' + cards.map(function (u) {
       var big = u === t.total || t.units.length === 1;
       return '<div class="tcard' + (big ? ' total' : '') + '"><div class="hd"><b>' + esc(u.name) + '</b><span class="pill ' + u.status + '">' + STATUS_L[u.status] + '</span></div>' +
-        '<div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')</span></div>' +
+        '<div class="fig2"><b>' + usd(u.mtd) + '</b> of ' + usd(u.target) + '<span class="sub">On pace for ' + usd(u.projected) + ' (' + (u.gap >= 0 ? usd(u.gap) + ' over' : usd(-u.gap) + ' short') + ')' +
+        (u.ytd ? '<br>' + t.year + ' so far: ' + usd(u.ytd.actual) + ' against ' + usd(u.ytd.target) + ' (' + Math.round(100 * u.ytd.actual / (u.ytd.target || 1)) + '%), year target ' + usd(u.ytd.full) : '') + '</span></div>' +
         tchart(u, big) + '</div>';
     }).join('') + '</div>';
   }
