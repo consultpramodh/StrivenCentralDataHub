@@ -122,7 +122,7 @@
  * order's Last Invoiced Date and Invoiced Total in the lines report). Cost is labelled as today's cost (Striven keeps
  * one cost per item). Service views say In Progress where showrooms say Approved; Quotes and Units are not shown for
  * Service (Service Work Orders are not quoted and are not in the lines report).
- * Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
+ * Version 10.3 — Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
  * against the same days last year, split into parts and accessories / labour and charges. Needs the SO Type "Service
  * Work Order" in the sales order lines report; until then the section says so. Service lines stay out of the showroom
  * units. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
@@ -135,7 +135,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.2 · 2026-12-15';
+const BWR_VERSION = '10.3 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
