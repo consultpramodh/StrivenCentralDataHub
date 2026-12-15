@@ -32,6 +32,7 @@
  *   bwrCheckStrivenLinks() Says whether SO numbers and customer names link to Striven, and why not.
  *   bwrReportProbe()      Reads one row of each report and logs which columns were recognised.
  *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
+ *   bwrBackfillHistory()  Once: loads older sales orders from a wider copy of the SO report, so every month has last year.
  *   bwrSetupTargets()     Optional. Sets up BWR_TARGETS: one row per store per year, for an annual target or another growth %.
  *   doGet()               Serves the page (used by the web app deployment).
  *
@@ -92,6 +93,11 @@
  * BWR_TARGETS is optional and per year (Store | Year | Annual target | Growth %); an annual target is spread over the
  * months in last year's pattern. Target cards show the year so far once every month of the year has a target.
  *
+ * Version 9.2 (2026-12-15) — every section opens on demand: the heading and its one-line answer show, the chart and
+ * tables open with a button (remembered on the device; "Show every chart and table" opens all; printing shows all).
+ * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
+ * 13-month trend has the same month last year.
+ *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
 
@@ -100,7 +106,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.1.0 · 2026-12-15';
+const BWR_VERSION = '9.2.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -275,7 +281,7 @@ function bwrSetupTargets() {
   const n = sh.getLastRow() - 1;
   if (n > 0) { sh.getRange(2, 3, n, 1).setNumberFormat('#,##0'); sh.getRange(2, 4, n, 1).setNumberFormat('0'); sh.getRange(2, 5, n, 1).setNumberFormat('#,##0'); }
   Logger.log('BWR_TARGETS: ' + add.length + ' rows added (' + units.join(', ') + '). Optional: blank = same month last year + ' +
-    Math.round(100 * BWR.TARGET_GROWTH) + '%. Column E counts only what the Hub holds (from ' + (inputs.opts.scanStart || 'its first sync') + ').');
+    Math.round(100 * BWR.TARGET_GROWTH) + '%. Column E counts only what the Hub holds (from ' + ([inputs.opts.scanStart, inputs.opts.historyFrom].filter(Boolean).sort()[0] || 'its first sync') + ').');
 }
 
 /** Old name, kept so existing habits and links to it keep working. */
@@ -448,7 +454,9 @@ function bwrPrepareRows_(orders, tasks, opts) {
         InstallScheduled: open.map(t => t.StartDate).filter(Boolean).sort()[0] || '',
         InstallProblem: partial.length ? String(partial[partial.length - 1].InstallResult) : '',
         NeedsInstall: ts.length > 0 || installTypes.indexOf(String(o.Type || '').trim().toLowerCase()) >= 0,
-        Closed: closed.indexOf(statusId) >= 0,
+        // An order only the history pull has seen was not modified in the daily report's 12 months: whatever it still
+        // says (Quoted, Approved) is stale, so it counts for its dates and totals but never as open or to chase.
+        Closed: closed.indexOf(statusId) >= 0 || o.NeedsDetail === 'HISTORY',
         OpenQuote: openQuote.indexOf(statusId) >= 0,
         ServicedDate: serviced[0] || '',
         DeliveredDate: delivered[0] || '',
@@ -644,7 +652,8 @@ function bwrTrendPeriods_(end, dataFrom) {
 function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   opts = opts || {};
   const all = bwrPrepareRows_(inputs.orders, inputs.tasks, inputs.opts);
-  const dataFrom = inputs.opts.scanStart || bwrAddDays_(periodEnd, -365);
+  // The history pull (bwrBackfillHistory) can reach further back than the daily report's window.
+  const dataFrom = [inputs.opts.scanStart, inputs.opts.historyFrom].filter(Boolean).sort()[0] || bwrAddDays_(periodEnd, -365);
   const periods = bwrTrendPeriods_(periodEnd, dataFrom);
   const asOf = opts.asOf || bwrToday_();
   const cur = periods[periods.length - 1];
@@ -1261,6 +1270,7 @@ function bwrLoadModelInputs_(ss) {
   return { orders, tasks, targets: bwrReadTargets_(ss), opts: {
     jobTasks: jobTasks,
     scanStart: kv.scanStart || '',
+    historyFrom: kv.historyFrom || '',
     installOrderTypes: (props.getProperty('BWR_INSTALL_ORDER_TYPES') || '').split(','),
     repStores: bwrParseRepStores_(props.getProperty('BWR_REP_STORES') || BWR.REP_STORES),
   } };
@@ -1503,7 +1513,7 @@ function bwrLog_(caller, ok, msg, calls, rows, secs) {
  * ========================================================================= */
 
 const BWR_R = {
-  PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI' },
+  PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI', history: 'Striven_SOStatus_History_ReportAPI' },
   PAGE_SIZE: 5000,
   MAX_PAGES: 20,
   WINDOW_DAYS: 365,            // both reports keep records modified in the last 12 months
@@ -1655,6 +1665,62 @@ function bwrSyncFromReports() {
   }
 }
 
+/**
+ * One-time history pull, so every month in the 13-month trend has the same month last year.
+ * The daily report only keeps sales orders modified in the last 12 months. In Striven, save a copy of that report and set
+ * its "Date Last Modified" filter to the last 25 months (or on or after the 1st of the month 25 months ago); put the
+ * copy's API URL in Script Property Striven_SOStatus_History_ReportAPI, then run this once.
+ * Only orders the Hub does not have are added; nothing already there is changed. Orders not modified for 12 months are
+ * kept as history (dates and totals only, never open or to chase). The Hub then counts as holding data from the
+ * earliest "Date Last Modified" in the copy. Safe to run again. The copy can be deleted afterwards.
+ */
+function bwrBackfillHistory() {
+  const started = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) { Logger.log('A sync is running. Try again in a few minutes.'); return; }
+  let api = null, ok = true, msg = '', rowsOut = 0;
+  try {
+    const prop = BWR_R.PROPS.history;
+    if (!PropertiesService.getScriptProperties().getProperty(prop)) {
+      throw new Error('Set Script Property ' + prop + ' to the API URL of a copy of the sales order report whose Date Last Modified filter covers the last 25 months.');
+    }
+    api = new BwrApi_(started + 25 * 60 * 1000);
+    const rows = bwrReadReport_(api, prop);
+    if (!rows.length) throw new Error('The history report came back empty. Nothing was saved.');
+    const store = new BwrStore_(), stamp = bwrNowStamp_(), unmapped = { so: {}, task: {} };
+    const daily = bwrAddDays_(bwrToday_(), -BWR_R.WINDOW_DAYS + 7);
+    let added = 0, had = 0, earliest = '';
+    rows.forEach(r => {
+      const idx = bwrRIndex_(r), id = bwrRId_(bwrRGet_(idx, BWR_R.ORDER.SOId));
+      if (!id) return;
+      const lm = bwrDay_(bwrRText_(bwrRGet_(idx, BWR_R.ORDER.LastModified)));
+      if (lm && (!earliest || lm < earliest)) earliest = lm;
+      if (store.orders[id]) { had++; return; }
+      bwrApplyOrderRow_(store, r, stamp, unmapped);
+      const o = store.orders[id];
+      if (!o.LastUpdated || o.LastUpdated < daily) o.NeedsDetail = 'HISTORY';
+      added++;
+    });
+    if (!earliest) throw new Error('The history report has no "Date Last Modified" column, so how far back it reaches is unknown. Add that column and run again. Nothing was saved.');
+    const before = store.state('historyFrom');
+    if (!before || earliest < before) store.setState('historyFrom', earliest);
+    store.save();
+    rowsOut = rows.length;
+    msg = 'History pull: ' + rows.length + ' rows, ' + added + ' older orders added, ' + had + ' already in the Hub. The Hub now holds orders from ' +
+      store.state('historyFrom') + '.' + (Object.keys(unmapped.so).length ? ' UNMAPPED SO statuses: ' + JSON.stringify(unmapped.so) : '') + ' | API calls ' + api.calls;
+    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    Logger.log(msg);
+  } catch (e) {
+    ok = false;
+    msg = String(e && e.message || e);
+    throw e;
+  } finally {
+    bwrLog_('bwrBackfillHistory', ok, msg, api ? api.calls : 0, rowsOut, (Date.now() - started) / 1000);
+    lock.releaseLock();
+  }
+}
+
 // Status names (lower case, letters and digits only) -> Striven status ids. Add any name the sync log lists as UNMAPPED.
 const BWR_R_SO_STATUS = { incomplete: 18, quoted: 19, pending: 20, pendingapproval: 20, declined: 21, approved: 22,
   canceled: 23, cancelled: 23, lost: 24, inprogress: 25, completed: 27 };
@@ -1772,7 +1838,7 @@ function bwrTaskKind_(type, name) {
 
 /** Reads a report (all pages). size/maxPages are only for the probe. Throws instead of returning a partial report. */
 function bwrReadReport_(api, propName, size, maxPages) {
-  const urls = { Striven_SOStatus_ReportAPI: Striven_SOStatus_ReportAPI, Striven_TasksVsSO_ReportAPI: Striven_TasksVsSO_ReportAPI };
+  const urls = { Striven_SOStatus_ReportAPI: Striven_SOStatus_ReportAPI, Striven_TasksVsSO_ReportAPI: Striven_TasksVsSO_ReportAPI, Striven_SOStatus_History_ReportAPI: '' };
   const base = PropertiesService.getScriptProperties().getProperty(propName) || urls[propName];
   if (!base) throw new Error('No URL for report ' + propName + ': set a Script Property named ' + propName + ' to the report URL.');
   const pageSize = size || BWR_R.PAGE_SIZE;
@@ -2187,7 +2253,27 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     .fig:nth-child(n+3) { border-top: 1px solid var(--iron-line); }
     .fig .val { font-size: 32px; }
   }
+  /* Sections open on demand: shut = the heading and the one-line answer only */
+  .opener { display: inline-flex; align-items: center; gap: 8px; margin-top: 14px; padding: 8px 14px; min-height: 38px; border: 1px solid var(--rule);
+    border-radius: 8px; background: var(--slab); color: var(--ink); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+  .opener:hover { border-color: var(--ink-3); }
+  .opener::after { content: ""; width: 7px; height: 7px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg) translateY(-2px); transition: transform .15s; }
+  .opener[aria-expanded="true"]::after { transform: rotate(-135deg) translate(-2px, 0); }
+  .sec.shut { padding: 30px 0; }
+  .sec.shut > :not(.rail) { display: none; }
+  .sec.shut .rail { grid-column: 1 / -1; }
+  .sec.shut .rail .how, .sec.shut .rail .key { display: none; }
+  .sec.shut .rail .say { max-width: 75ch; margin-bottom: 0; }
+  .openall { display: flex; justify-content: flex-end; padding: 18px 0 0; }
+  .openall .opener { margin: 0; }
+  details.dt { margin-top: 14px; }
+  details.dt > summary { display: inline-flex; cursor: pointer; font-size: 14px; font-weight: 600; color: var(--ink-2); padding: 6px 0; list-style: none; }
+  details.dt > summary::-webkit-details-marker { display: none; }
+  details.dt > summary::before { content: "+"; display: inline-block; width: 18px; font-weight: 700; }
+  details.dt[open] > summary::before { content: "−"; }
   @media print {
+    .sec.shut > :not(.rail) { display: block !important; } .sec.shut .rail .how, .sec.shut .rail .key { display: block !important; }
+    .opener, .openall { display: none !important; }
     body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .picker, .chips, .more, .tabs, .seg { display: none; } .sec { break-inside: avoid; }
   }
@@ -2209,6 +2295,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 </header>
 
 <main class="wrap">
+  <div class="openall"><button class="opener" id="open-all" aria-expanded="false">Show every chart and table</button></div>
   <section class="sec" id="s-trend">
     <div class="rail"><h2 id="trend-title">The last 6 months</h2>
       <p class="say" id="trend-say"></p>
@@ -2273,8 +2360,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
         <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means new quotes fell below it.</li>
         <li>Task dates: install, delivery, service and go-back tasks from Striven, dated by their Start Date (the day on site) once marked Done. An install counts as Done when its Installation Status is "Completely Done". Fully Invoiced means the invoiced total reached the SO Total.</li>
         <li>Days from Created to Fully Invoiced: jobs Fully Invoiced in the last 90 days, one set per SO Type and kind of work, so the step averages add up to the whole job. Typical = the median job.</li>
-        <li>The monthly trend compares each month with the same month a year earlier; this month is compared day for day (the 1st to the last sync). The Hub holds data from Dec 2025, so earlier months show no comparison yet.</li>
-        <li>Store targets are the monthly targets for Approved SO Total in the Hub tab BWR_TARGETS. On target = projected month end within ±5% of the target.</li>
+        <li>The monthly trend compares each month with the same month a year earlier; this month is compared day for day (the 1st to the last sync). A month shows no comparison when the Hub holds no data for it a year earlier.</li>
+        <li>Store targets for Approved SO Total: the same month last year + 10%, unless an annual target is set in the Hub tab BWR_TARGETS (then spread over the months in last year’s pattern). On target = projected month end within ±5% of the target.</li>
         <li>Quote options: quotes for one customer created within 14 days of each other count as options for one job. Once one is Approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes and to "Quoted, not Approved".</li>
         <li>Sales or Service is decided by the SO type: a Service Work Order is Service, whoever wrote it; every other type is Sales. An order with no type falls back to its sales rep's store. Online orders are the ones named "Online Order #".</li>
         <li>Showrooms (Sales) are all stores; Sales-type orders written by the Service team show as "Service team sales". Orders to chase are worked out every night.</li>
@@ -2405,7 +2492,7 @@ var SNAP = __SNAPSHOT_JSON__;
   }
 
   // ---- The last 6 months: one measure at a time, a column per two weeks
-  var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks';
+  var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks', trendTableOpen = false;
   window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
@@ -2514,7 +2601,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var parts = row.stack ? row.split.filter(function (p) { return p.series.some(function (x) { return x; }); }) : null;
     $('trend-title').textContent = 'The last 13 months';
     $('trend-how').textContent = 'One column per month; this month runs to the last sync and is compared with the same days last year. ' +
-      'The Hub holds data from Dec 2025, so a month shows last year once the Hub has that month.';
+      (M.some(function (mo) { return !mo.ly; }) ? 'Months without a last-year figure are ones the Hub holds no data for a year earlier: run bwrBackfillHistory() once to load them.' : '');
     $('trend-key').innerHTML = (parts ? parts.map(function (p) { return '<span><i style="background:' + SEG_COL[p.seg] + '"></i>' + esc(p.name) + '</span>'; }).join('')
         : '<span><i style="background:var(--bar)"></i>This month to date</span><span><i style="background:var(--steel)"></i>Earlier months</span>') +
       '<span><i style="background:#C0703A;height:3px"></i>Same month last year</span>' +
@@ -2572,8 +2659,9 @@ var SNAP = __SNAPSHOT_JSON__;
         '<td class="r ' + (c ? (c.d > 0 ? 'up' : c.d < 0 ? 'down' : '') : '') + '">' + (c ? arrow(c.d) + esc(c.t) : '') + '</td>' +
         (tg ? '<td class="r">' + (tg[i] != null ? fmt(tg[i], f.f) + '<span class="sub">' + Math.round(100 * (s[i] || 0) / tg[i]) + '% of target</span>' : '') + '</td>' : '') + '</tr>';
     }).reverse().join('');
-    $('trend-table').innerHTML = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
-      (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    $('trend-table').innerHTML = '<details class="dt" id="trend-dt"' + (trendTableOpen ? ' open' : '') + '><summary>Month by month, against the same month last year</summary><div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">This year</th><th class="r">Same month last year</th><th class="r">Change</th>' +
+      (tg ? '<th class="r">Target</th>' : '') + '</tr></thead><tbody>' + rows + '</tbody></table></div></details>';
+    $('trend-dt').addEventListener('toggle', function () { trendTableOpen = this.open; });
   }
 
   // ---- Orders created by type: stacked columns over 6 months, then a table for these two weeks
@@ -3006,6 +3094,7 @@ var SNAP = __SNAPSHOT_JSON__;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
     figures(m); trend(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    if (typeof syncAll === 'function') syncAll();
   }
   var sel = $('view');
   sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
@@ -3016,6 +3105,44 @@ var SNAP = __SNAPSHOT_JSON__;
   });
   if (LINKS.order || LINKS.customer) $('chase-how').textContent += ' Tap a customer or SO number to open it in Striven.';
   $('stamp').textContent = 'Updated ' + SNAP.updated + '. Version ' + SNAP.version + '.';
+
+  // ---- Sections open on demand. What was opened is remembered on this device.
+  var OPEN_KEY = 'bwr-open-sections', opened = {};
+  try { (JSON.parse(localStorage.getItem(OPEN_KEY) || '[]') || []).forEach(function (id) { opened[id] = true; }); } catch (e) { /* storage blocked */ }
+  var SECS = Array.prototype.slice.call(document.querySelectorAll('main .sec'));
+  function saveOpen() { try { localStorage.setItem(OPEN_KEY, JSON.stringify(Object.keys(opened).filter(function (k) { return opened[k]; }))); } catch (e) { /* storage blocked */ } }
+  function setOpen(sec, on, quiet) {
+    sec.classList.toggle('shut', !on);
+    var b = sec.querySelector('.opener');
+    b.setAttribute('aria-expanded', on); b.textContent = on ? 'Hide the chart and numbers' : 'Show the chart and numbers';
+    opened[sec.id] = on;
+    // Charts sized to their box are drawn again once the box is visible.
+    if (on && !quiet && trendModel) { if (sec.id === 's-trend') trend(trendModel); if (sec.id === 's-types') types(trendModel); }
+  }
+  function syncAll() {
+    var vis = SECS.filter(function (x) { return x.style.display !== 'none'; }), all = vis.length && vis.every(function (x) { return !x.classList.contains('shut'); });
+    $('open-all').setAttribute('aria-expanded', all); $('open-all').textContent = all ? 'Hide every chart and table' : 'Show every chart and table';
+  }
+  SECS.forEach(function (sec) {
+    var b = document.createElement('button');
+    b.className = 'opener'; b.type = 'button'; b.setAttribute('aria-controls', sec.id);
+    sec.querySelector('.rail').appendChild(b);
+    b.addEventListener('click', function () { setOpen(sec, sec.classList.contains('shut')); saveOpen(); syncAll(); });
+    setOpen(sec, !!opened[sec.id], true);
+  });
+  $('open-all').addEventListener('click', function () {
+    var on = this.getAttribute('aria-expanded') !== 'true';
+    SECS.forEach(function (sec) { setOpen(sec, on, true); });
+    if (on && trendModel) { trend(trendModel); types(trendModel); }
+    saveOpen(); syncAll();
+  });
+  window.addEventListener('beforeprint', function () {
+    SECS.forEach(function (sec) { sec.classList.remove('shut'); });
+    var d = $('trend-dt'); if (d) d.open = true;
+    if (trendModel) { trend(trendModel); types(trendModel); }
+  });
+  window.addEventListener('afterprint', function () { SECS.forEach(function (sec) { setOpen(sec, !!opened[sec.id], true); }); });
+  syncAll();
   render(sel.value);
 
   // ---- One tooltip for every chart: follows the pointer, and opens on tap on phones and tablets
