@@ -119,7 +119,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.6.0 · 2026-12-15';
+const BWR_VERSION = '9.6.1 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1232,7 +1232,8 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
       for (let i = 0; i < n; i++) keys.push(K + i);
       const got = cache.getAll(keys);
       if (keys.every(k => got[k] !== undefined && got[k] !== null)) {
-        try { return JSON.parse(keys.map(k => got[k]).join('')); } catch (e) { /* rebuild below */ }
+        // A snapshot saved by an earlier version of this script lacks what the new page needs: rebuild it.
+        try { const old = JSON.parse(keys.map(k => got[k]).join('')); if (old && old.version === BWR_VERSION) return old; } catch (e) { /* rebuild below */ }
       }
     }
   }
@@ -3157,6 +3158,7 @@ var SNAP = __SNAPSHOT_JSON__;
       var c = all.filter(function (o) { return o[A.cur] === 1; }), p0 = all.filter(function (o) { return o[A.cur] === 0; }), pick = brk.p ? c : p0;
       var sum = function (l) { return l.reduce(function (t, o) { return t + o[A.usd]; }, 0); };
       var shown = brk.all ? pick : pick.slice(0, 10);
+      if (!SNAP.appr) return '<div class="blist"><p class="sub">This snapshot was saved before order lists existed. Run bwrRefreshSnapshot() in the script editor (or wait for tonight’s sync) and reload.</p></div>';
       return '<div class="blist"><div class="seg" role="group" aria-label="Period"><button data-p="1" aria-pressed="' + (brk.p === 1) + '">These two weeks: ' + num(c.length) + ', ' + usd(sum(c)) + '</button>' +
         '<button data-p="0" aria-pressed="' + (brk.p === 0) + '">' + BEFORE.replace(/^t/, 'T') + ': ' + num(p0.length) + ', ' + usd(sum(p0)) + '</button></div>' +
         (pick.length ? orderRows(shown, m.breakdown.key !== 'Rep') + (pick.length > shown.length ? '<button class="more" id="brk-more">Show all ' + num(pick.length) + '</button>' : '')
