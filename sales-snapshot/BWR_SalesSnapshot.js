@@ -33,6 +33,7 @@
  *   bwrReportProbe()      Reads one row of each report and logs which columns were recognised.
  *   bwrCheckStores()      Logs the rep → store list in use and any rep without a store.
  *   bwrBackfillHistory()  Once: loads older sales orders from a wider copy of the SO report, so every month has last year.
+ *   bwrSyncTransactions() Once, after setting Striven_Transactions_ReportAPI: fills BWR_TRANSACTIONS now (then nightly).
  *   bwrSetupTargets()     Optional. Sets up BWR_TARGETS: one row per store per year, for an annual target or another growth %.
  *   doGet()               Serves the page (used by the web app deployment).
  *
@@ -40,6 +41,7 @@
  *   CLIENT_ID, CLIENT_SECRET                   (already set in the Hub)
  *   Striven_SOStatus_ReportAPI                 report URL for sales orders (contains the report's access key)
  *   Striven_TasksVsSO_ReportAPI                report URL for tasks (contains the report's access key)
+ *   Striven_Transactions_ReportAPI             optional; report URL for payments / receipts / refunds (Collections)
  *   BWR_RECIPIENTS                             comma-separated emails
  *   BWR_SNAPSHOT_URL                           optional; the web app link used in the email
  *   BWR_INSTALL_ORDER_TYPES                    optional; order types that always need an install (e.g. "Fireplace")
@@ -119,7 +121,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.8 · 2026-12-15';
+const BWR_VERSION = '9.9 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -150,7 +152,7 @@ const BWR = {
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
   TARGET_GROWTH: 0.10,             // Automatic target: the same month last year + 10% (per store, Approved SO Total)
-  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS' },
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
   // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
@@ -185,6 +187,7 @@ const BWR_TARGET_COLS = ['Store', 'Year', 'Annual target: Approved SO Total ($)'
 const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'CustomerId', 'Customer', 'Total',
   'StatusId', 'Status', 'InvoiceStatusId', 'DateCreated', 'ApprovedDate', 'InvoicedDate', 'LastUpdated', 'IsChangeOrder', 'ParentId', 'StoreSource', 'DetailSyncedAt', 'NeedsDetail',
   'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError'];
+const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
 
@@ -696,7 +699,7 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
   return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods,
-    months: ctx.months, open: opts.only ? [] : bwrOpenOrders_(all, asOf),
+    months: ctx.months, collections: opts.only ? null : bwrCollections_(inputs.tx || [], all, ctx, inputs.opts.repStores || {}), open: opts.only ? [] : bwrOpenOrders_(all, asOf),
     // Orders approved in these two weeks (1) or the two before (0), for the lists behind "by store" and "What changed".
     appr: opts.only ? [] : all.filter(o => bwrIn_(o.ApprovedDate, ctx.cur) || bwrIn_(o.ApprovedDate, ctx.prev)).map(o =>
       [o.SOId, o.Number, o.Customer || '(no name)', o.CustomerId || '', o.Store, o.Segment, o.Type, o.Rep, Math.round(o.Total), o.ApprovedDate, bwrIn_(o.ApprovedDate, ctx.cur) ? 1 : 0, o.Unit]) };
@@ -1297,7 +1300,7 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
     periods: s.periods.map(bwrRangeText_), targets: BWR.TARGETS, views: s.views, models: s.models,
     months: s.months.map(m => ({ label: m.label, short: m.short, partial: m.partial, has: m.has, ly: !!m.ly,
       lyLabel: m.ly ? bwrRangeText_(m.ly) : '' })),
-    ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND,
+    ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND, collections: s.collections || null,
     links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
@@ -1329,6 +1332,14 @@ function bwrRemoveOldTabs_(ss) {
   return names;
 }
 
+/** BWR_TRANSACTIONS as [{Type, Number, Date, Amount, CreatedBy}]; [] when the tab is missing. */
+function bwrReadTransactions_(ss) {
+  const sh = ss.getSheetByName(BWR.SHEETS.tx);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, BWR_TX_COLS.length).getValues().map(r => ({
+    Type: String(r[0]), Number: String(r[1]), Date: bwrIsDate_(r[2]) ? bwrDay_(r[2]) : String(r[2]).slice(0, 10), Amount: Number(r[3]) || 0, CreatedBy: String(r[4]) }));
+}
+
 /** Reads everything the snapshot needs from the Hub sheet once: {orders, tasks, opts}. */
 function bwrLoadModelInputs_(ss) {
   const orders = Object.values(bwrReadTable_(ss, BWR.SHEETS.orders, BWR_ORDER_COLS, 'SOId'));
@@ -1336,7 +1347,7 @@ function bwrLoadModelInputs_(ss) {
   const kv = bwrReadState_(ss);
   const props = PropertiesService.getScriptProperties();
   const jobTasks = Object.values(bwrReadTable_(ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, 'TaskId'));
-  return { orders, tasks, targets: bwrReadTargets_(ss), opts: {
+  return { orders, tasks, targets: bwrReadTargets_(ss), tx: bwrReadTransactions_(ss), opts: {
     jobTasks: jobTasks,
     scanStart: kv.scanStart || '',
     historyFrom: kv.historyFrom || '',
@@ -1582,7 +1593,15 @@ function bwrLog_(caller, ok, msg, calls, rows, secs) {
  * ========================================================================= */
 
 const BWR_R = {
-  PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI', history: 'Striven_SOStatus_History_ReportAPI' },
+  PROPS: { orders: 'Striven_SOStatus_ReportAPI', tasks: 'Striven_TasksVsSO_ReportAPI', history: 'Striven_SOStatus_History_ReportAPI',
+    tx: 'Striven_Transactions_ReportAPI' },
+  TX: {
+    Type: ['Type', 'Transaction Type', 'TransactionType'],
+    Number: ['Number', 'Transaction Number', 'Reference'],
+    Date: ['TransactionDate', 'Transaction Date', 'Date'],
+    Amount: ['Amount', 'Transaction Amount'],
+    CreatedBy: ['CreatedBy', 'Created By', 'Entered By'],
+  },
   PAGE_SIZE: 5000,
   MAX_PAGES: 20,
   WINDOW_DAYS: 365,            // both reports keep records modified in the last 12 months
@@ -1712,6 +1731,10 @@ function bwrSyncFromReports() {
     bwrWriteTable_(store.ss, BWR_R.JOB_TASKS_SHEET, BWR_JOB_TASK_COLS, job);
 
     rowsOut = orderRows.length + taskRows.length;
+    // Payments, sales receipts and refunds, for the collections trend. Optional: a failure here never stops the sync.
+    let txMsg = '';
+    try { const n = bwrSyncTransactions_(api, store.ss); txMsg = n === null ? '' : '; ' + n + ' transactions'; }
+    catch (e) { txMsg = '; transactions FAILED: ' + String(e && e.message || e).slice(0, 150); }
     msg = 'Report sync: ' + orderRows.length + ' order rows' + (orderSkipped ? ' (' + orderSkipped + ' without an ID skipped)' : '') +
       ', ' + taskRows.length + ' task rows (' + Object.keys(kinds).map(k => k + ' ' + kinds[k]).join(', ') + ')' +
       (taskSkipped ? ', ' + taskSkipped + ' without a task number skipped' : '') +
@@ -1719,7 +1742,7 @@ function bwrSyncFromReports() {
         missing.slice(0, 10).map(k => store.orders[k].Number || k).join(', ') : '') +
       (Object.keys(unmapped.so).length ? '; UNMAPPED SO statuses: ' + JSON.stringify(unmapped.so) : '') +
       (Object.keys(unmapped.task).length ? '; UNMAPPED task statuses: ' + JSON.stringify(unmapped.task) : '') +
-      ' | API calls ' + api.calls;
+      txMsg + ' | API calls ' + api.calls;
 
     try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
     catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
@@ -1732,6 +1755,109 @@ function bwrSyncFromReports() {
     bwrLog_('bwrSyncFromReports', ok, msg, api ? api.calls : 0, rowsOut, (Date.now() - started) / 1000);
     lock.releaseLock();
   }
+}
+
+/**
+ * Collections: copies Striven's transactions report (payments, sales receipts, refunds) into the Hub tab
+ * BWR_TRANSACTIONS and refreshes the page. Put the report's API URL in Script Property Striven_Transactions_ReportAPI
+ * (never in this file: the URL holds the report's access key). The nightly bwrSyncFromReports() then keeps it current;
+ * run this once to fill it now.
+ */
+function bwrSyncTransactions() {
+  const started = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) { Logger.log('A sync is running. Try again in a few minutes.'); return; }
+  let api = null, ok = true, msg = '', n = 0;
+  try {
+    api = new BwrApi_(started + 25 * 60 * 1000);
+    n = bwrSyncTransactions_(api, SpreadsheetApp.openById(BWR.SHEET_ID));
+    if (n === null) throw new Error('Set Script Property ' + BWR_R.PROPS.tx + ' to the API URL of the transactions report.');
+    msg = 'Transactions: ' + n + ' rows saved to ' + BWR.SHEETS.tx + ' | API calls ' + api.calls;
+    try { bwrRefreshSnapshot_(bwrLastPeriodEnd_(), null); msg += '; snapshot refreshed'; }
+    catch (e) { msg += '; snapshot FAILED: ' + String(e && e.message || e).slice(0, 150); }
+    Logger.log(msg);
+  } catch (e) {
+    ok = false;
+    msg = String(e && e.message || e);
+    throw e;
+  } finally {
+    bwrLog_('bwrSyncTransactions', ok, msg, api ? api.calls : 0, n || 0, (Date.now() - started) / 1000);
+    lock.releaseLock();
+  }
+}
+
+/** Reads the transactions report and replaces BWR_TRANSACTIONS. Returns the rows saved, or null when no URL is set. */
+function bwrSyncTransactions_(api, ss) {
+  if (!PropertiesService.getScriptProperties().getProperty(BWR_R.PROPS.tx)) return null;
+  const rows = bwrReadReport_(api, BWR_R.PROPS.tx), F = BWR_R.TX, out = [];
+  if (!rows.length) throw new Error('The transactions report came back empty. Nothing was saved.');
+  rows.forEach(r => {
+    const idx = bwrRIndex_(r), type = bwrRText_(bwrRGet_(idx, F.Type)), day = bwrDay_(bwrRText_(bwrRGet_(idx, F.Date)));
+    if (!type || !day) return;
+    out.push([type, bwrRText_(bwrRGet_(idx, F.Number)), day, bwrRMoney_(bwrRGet_(idx, F.Amount)), bwrRText_(bwrRGet_(idx, F.CreatedBy))]);
+  });
+  if (!out.length) throw new Error('No transaction had a type and a date. Check the report columns. Nothing was saved.');
+  const sh = bwrEnsureSheet_(ss, BWR.SHEETS.tx, BWR_TX_COLS);
+  sh.getRange(1, 1, 1, BWR_TX_COLS.length).setValues([BWR_TX_COLS]);
+  if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, BWR_TX_COLS.length).clearContent();
+  sh.getRange(2, 1, out.length, 3).setNumberFormat('@');
+  sh.getRange(2, 5, out.length, 1).setNumberFormat('@');
+  sh.getRange(2, 1, out.length, BWR_TX_COLS.length).setValues(out);
+  return out.length;
+}
+
+/**
+ * Money collected, from the transactions: Payments and Sales Receipts in, refunds out. Striven shows a payment as a
+ * negative amount (a credit to the customer) and a sales receipt as positive; both are money in. Company-wide only:
+ * the report has no customer or store, so "by store" goes by who entered the payment (their store in REP_STORES).
+ * Per two-week period, this month and the 12 before with the same days a year earlier, this year to date, and the
+ * Fully Invoiced SO Total of each month next to it.
+ */
+function bwrCollections_(tx, all, ctx, repStores) {
+  if (!tx || !tx.length) return null;
+  const list = tx.map(t => {
+    const a = Number(t.Amount) || 0, type = String(t.Type || '');
+    const refund = /refund/i.test(type), receipt = /receipt/i.test(type);
+    return { d: t.Date, by: String(t.CreatedBy || ''), inn: refund ? 0 : receipt ? a : -a, ref: refund ? Math.abs(a) : 0, rec: receipt ? a : 0 };
+  }).filter(t => t.d);
+  if (!list.length) return null;
+  const from = list.reduce((m, t) => t.d < m ? t.d : m, list[0].d), to = list.reduce((m, t) => t.d > m ? t.d : m, list[0].d);
+  const sum = r => {
+    const o = { inn: 0, ref: 0, rec: 0, n: 0 };
+    list.forEach(t => { if (t.d >= r.from && t.d <= r.to) { o.inn += t.inn; o.ref += t.ref; o.rec += t.rec; if (t.inn) o.n++; } });
+    o.net = o.inn - o.ref;
+    return o;
+  };
+  const covers = r => r && r.from >= from;
+  const fmt = o => o ? { net: Math.round(o.net), inn: Math.round(o.inn), ref: Math.round(o.ref), rec: Math.round(o.rec), n: o.n } : null;
+  const lyOf = r => ({ from: bwrAddDays_(r.from, -364), to: bwrAddDays_(r.to, -364) });
+  const periods = ctx.periods.map(p => covers(p) ? Math.round(sum(p).net) : null);
+  const L = periods.length - 1, nr = bwrNormal_(periods.map(x => x === null ? null : x), L, 'usd');
+  const months = ctx.months.map(mo => {
+    const lyFrom = bwrAddMonths_(mo.from, -12), lyEnd = bwrAddDays_(bwrAddMonths_(lyFrom, 1), -1);
+    const ly = { from: lyFrom, to: mo.partial ? bwrAddMonths_(mo.to, -12) : lyEnd };
+    let inv = 0;
+    all.forEach(o => { if (bwrIn_(o.InvoicedDate, mo)) inv += o.Total; });
+    return { cur: covers(mo) ? fmt(sum(mo)) : null, ly: covers(ly) ? fmt(sum(ly)) : null, inv: mo.has ? Math.round(inv) : null };
+  });
+  const lastDay = ctx.months[ctx.months.length - 1].to, y0 = lastDay.slice(0, 4) + '-01-01';
+  // The biggest single payment this month: one large payment can carry a month on its own
+  const mo0 = ctx.months[ctx.months.length - 1];
+  const bigOne = list.filter(t => t.d >= mo0.from && t.d <= mo0.to).reduce((b, t) => !b || t.inn > b.inn ? t : b, null);
+  const big = bigOne && bigOne.inn > 0 ? { usd: Math.round(bigOne.inn), d: bigOne.d, by: bigOne.by } : null;
+  const ytd = { from: y0, to: lastDay }, lyYtd = { from: bwrAddMonths_(y0, -12), to: bwrAddMonths_(lastDay, -12) };
+  // By who entered it, grouped by their store, for these two weeks and the two before
+  const people = {};
+  [[ctx.cur, 'cur'], [ctx.prev, 'prev']].forEach(([r, k]) => list.forEach(t => {
+    if (t.d < r.from || t.d > r.to || !(t.inn || t.ref)) return;
+    const p = people[t.by] = people[t.by] || { name: t.by || '(no name)', store: repStores[t.by.toLowerCase()] || 'Office and other', cur: 0, prev: 0, n: 0 };
+    p[k] += t.inn - t.ref; if (k === 'cur' && t.inn) p.n++;
+  }));
+  return { from: from, to: to, periods: periods, lo: nr ? nr.lo : null, hi: nr ? nr.hi : null,
+    cur: fmt(sum(ctx.cur)), prev: fmt(sum(ctx.prev)), ly: covers(lyOf(ctx.cur)) ? fmt(sum(lyOf(ctx.cur))) : null,
+    months: months, big: big, ytd: fmt(sum(ytd)), lyYtd: covers(lyYtd) ? fmt(sum(lyYtd)) : null, year: y0.slice(0, 4),
+    people: Object.keys(people).map(k => people[k]).map(p => ({ name: p.name, store: p.store, cur: Math.round(p.cur), prev: Math.round(p.prev), n: p.n }))
+      .sort((a, b) => b.cur - a.cur) };
 }
 
 /**
@@ -2284,6 +2410,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .olist { margin-top: 18px; }
   .olist h3 { font-size: 15px; margin: 0 0 8px; }
 
+  #collect-more .qtiles { margin-top: 14px; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
   /* customers quoted and their options */
   .qtiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
   .qt { background: #fff; border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -2518,6 +2645,13 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <div class="key"><span><i style="background:var(--bar)"></i>Approved SO Total, month to date</span><span><i class="tick" style="background:var(--brass)"></i>Target, spread evenly over the month</span><span><i style="background:repeating-linear-gradient(90deg,var(--ink-3) 0 3px,transparent 3px 6px)"></i>Projected at this month's pace</span></div></div>
     <div id="targets"></div>
   </section>
+  <section class="sec" id="s-collect">
+    <div class="rail"><h2>Collections</h2>
+      <p class="say" id="collect-say"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how" id="collect-how"></p></details>
+      <div class="key" id="collect-key"></div></div>
+    <div><div class="seg" id="collect-mode" role="group" aria-label="Period"></div><div class="plot tc" id="collect"></div><div id="collect-more"></div></div>
+  </section>
   <section class="sec" id="s-bridge">
     <div class="rail"><h2>What changed the Approved SO Total</h2>
       <p class="say" id="bridge-say"></p>
@@ -2704,7 +2838,7 @@ var SNAP = __SNAPSHOT_JSON__;
     if (d && d.classList && d.classList.contains('dt')) { DT[d.getAttribute('data-k')] = d.open; saveDT(); syncDtAll(); }
   }, true);
   var trendKey = null, trendModel = null, trendW = 0, trendMode = 'weeks';
-  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); } });
+  window.addEventListener('resize', function () { if (trendModel && Math.abs(window.innerWidth - trendW) > 40) { trend(trendModel); types(trendModel); targets(trendModel); collections(trendModel); } });
   function short(p) { return String(p || '').split(' – ')[0]; }
   function ticks(max) {
     var raw = max / 4, mag = Math.pow(10, Math.floor(Math.log10(raw || 1))), r = raw / mag;
@@ -3168,6 +3302,86 @@ var SNAP = __SNAPSHOT_JSON__;
       }).join('') + '</tbody></table>';
   }
 
+  // ---- Collections: money in (payments and sales receipts) less refunds, company-wide
+  var colMode = 'months';
+  function pctTxt(a, b) { if (!b) return ''; var p = Math.round(100 * (a - b) / Math.abs(b)); return (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + '%'; }
+  function collections(m) {
+    var C = SNAP.collections, sec = $('s-collect');
+    if (!C || m.kind !== 'whole') { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    var cur = C.cur, prev = C.prev, M = SNAP.months, last = C.months[C.months.length - 1], mo = M[M.length - 1];
+    var say = usd(cur.net) + ' collected these two weeks' + (prev ? ', ' + (cur.net >= prev.net ? 'up ' : 'down ') + pctTxt(cur.net, prev.net).replace(/^[+−]/, '') + ' on the two weeks before' : '') +
+      (C.ly ? ' and ' + (cur.net >= C.ly.net ? 'up ' : 'down ') + pctTxt(cur.net, C.ly.net).replace(/^[+−]/, '') + ' on the same two weeks last year' : '') + '. ';
+    if (last.cur && last.ly) say += mo.label.replace(/ \\(.*$/, '') + ' to date: ' + usd(last.cur.net) + ' against ' + usd(last.ly.net) + ' for the same days last year (' + pctTxt(last.cur.net, last.ly.net) + '). ';
+    if (C.big && last.cur && C.big.usd >= .2 * last.cur.net) say += 'That includes one payment of ' + usd(C.big.usd) + ' on ' + esc(C.big.d.slice(5).replace('-', '/')) + ' (entered by ' + C.big.by + '), ' + Math.round(100 * C.big.usd / last.cur.net) + '% of the month so far. ';
+    if (C.lyYtd) say += C.year + ' so far: ' + usd(C.ytd.net) + ', ' + pctTxt(C.ytd.net, C.lyYtd.net) + ' on last year.';
+    $('collect-say').textContent = say;
+    $('collect-how').textContent = 'From Striven’s transactions report (copied to the Hub tab BWR_TRANSACTIONS each night). Collected = Payments + Sales Receipts − refunds (Check: Refund), by Transaction Date. ' +
+      'The report has no customer or store, so this is company-wide only. Last year = the same days a year earlier. Fully Invoiced SO Total is shown beside it for scale: deposits are collected before an order is Fully Invoiced, so the two do not line up month by month. Data from ' + esc(C.from) + '.';
+    $('collect-mode').innerHTML = [['months', 'Month by month'], ['weeks', 'Two weeks']].map(function (x) {
+      return '<button data-m="' + x[0] + '" aria-pressed="' + (colMode === x[0]) + '">' + x[1] + '</button>'; }).join('');
+    $('collect-key').innerHTML = '<span><i style="background:var(--bar)"></i>Collected (latest)</span><span><i style="background:var(--steel)"></i>Earlier</span>' +
+      (colMode === 'months' ? '<span><i class="tick" style="background:var(--brass)"></i>Same month last year</span>' : (C.lo != null ? '<span><i style="background:#DCD3BE"></i>Normal range for now</span>' : ''));
+
+    // Columns: a value label on each, last year as a brass tick (months)
+    var box = $('collect'), W = Math.max(300, Math.min(1700, box.clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560;
+    var months = colMode === 'months', vals, labels, lyv = null, tips;
+    if (months) {
+      vals = C.months.map(function (x) { return x.cur ? x.cur.net : null; }); lyv = C.months.map(function (x) { return x.ly ? x.ly.net : null; });
+      labels = M.map(function (x) { return x.short; });
+      tips = C.months.map(function (x, i) { return M[i].label + ': ' + (x.cur ? usd(x.cur.net) : 'no data') + (x.ly ? ', last year ' + usd(x.ly.net) + ' (' + pctTxt(x.cur ? x.cur.net : 0, x.ly.net) + ')' : '') + (x.cur && x.cur.ref ? '; refunds ' + usd(x.cur.ref) : ''); });
+    } else {
+      vals = C.periods; labels = SNAP.periods.map(short);
+      tips = C.periods.map(function (v, i) { return (SNAP.periods[i] || '') + ': ' + (v == null ? 'no data' : usd(v)); });
+    }
+    var n = vals.length, L = n - 1, H = narrow ? 220 : 260, ml = 8, mr = 8, mt = 26, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
+    var top = Math.max.apply(null, vals.concat(lyv || [], [months ? 0 : (C.hi || 0), 1]).filter(function (x) { return x != null; })) * 1.12;
+    var slot = pw / n, bw = Math.min(56, slot * .62), X = function (i) { return ml + slot * (i + .5); }, Y = function (v) { return mt + ph - ph * Math.max(0, v) / top; };
+    var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Collected, ' + (months ? 'month by month' : 'per two weeks') + '">';
+    if (!months && C.lo != null) out += '<rect x="' + ml + '" y="' + Y(C.hi) + '" width="' + pw + '" height="' + Math.max(1, Y(C.lo) - Y(C.hi)) + '" fill="#DCD3BE" opacity=".55"/>';
+    out += '<line x1="' + ml + '" x2="' + (ml + pw) + '" y1="' + Y(0) + '" y2="' + Y(0) + '" stroke="#C2CBCA"/>';
+    vals.forEach(function (v, i) {
+      var lastC = i === L;
+      if (v != null) {
+        out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(v) + '" width="' + bw + '" height="' + Math.max(1.5, Y(0) - Y(v)) + '" rx="3" fill="' + (lastC ? 'var(--bar)' : 'var(--steel)') + '"/>';
+        var lyHi = lyv && lyv[i] != null ? Y(lyv[i]) : Infinity, ty = Math.min(Y(v), lyHi) - 6;
+        if (lastC || !narrow || (L - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + ty + '" text-anchor="middle" font-size="' + (lastC ? 13 : narrow ? 10 : 11) + '" font-weight="' + (lastC ? 680 : 560) + '" fill="var(--ink' + (lastC ? '' : '-2') + ')">' + usd(v) + '</text>';
+      }
+      if (lyv && lyv[i] != null) out += '<line x1="' + (X(i) - bw / 2 - 3) + '" x2="' + (X(i) + bw / 2 + 3) + '" y1="' + Y(lyv[i]) + '" y2="' + Y(lyv[i]) + '" stroke="var(--brass)" stroke-width="2.5"/>';
+      if (!narrow || (L - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 18) + '" text-anchor="middle" font-size="11.5" fill="' + (lastC ? 'var(--ink)' : 'var(--ink-3)') + '"' + (lastC ? ' font-weight="650"' : '') + '>' + esc(labels[i] || '') + '</text>';
+      out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' + esc(tips[i]) + '"/>';
+    });
+    if (months && mo.partial) out += '<text x="' + (ml + pw) + '" y="' + (H - 3) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + esc(mo.short) + ' is to date; its tick is the same days last year</text>';
+    box.innerHTML = out + '</svg>';
+
+    // Tiles and the tables behind the chart
+    var vs = function (a, b, lbl) { if (!b) return ''; var d = a - b; return '<span class="c ' + (d > 0 ? 'up' : d < 0 ? 'down' : '') + '">' + arrow(d) + pctTxt(a, b).replace(/^[+−]/, '') + '</span><span class="w">' + lbl + ' ' + usd(b) + '</span>'; };
+    var tiles = '<div class="qtiles">' +
+      '<div class="qt"><span class="l">These two weeks</span><b>' + usd(cur.net) + '</b>' + vs(cur.net, prev && prev.net, 'was') + '</div>' +
+      '<div class="qt"><span class="l">Same two weeks last year</span><b>' + (C.ly ? usd(C.ly.net) : '–') + '</b>' + (C.ly ? '<span class="w">now ' + pctTxt(cur.net, C.ly.net) + '</span>' : '') + '</div>' +
+      '<div class="qt"><span class="l">' + esc(C.year) + ' to date</span><b>' + usd(C.ytd.net) + '</b>' + (C.lyYtd ? vs(C.ytd.net, C.lyYtd.net, 'last year') : '') + '</div>' +
+      '<div class="qt"><span class="l">Refunds, these two weeks</span><b>' + usd(cur.ref) + '</b><span class="w">' + num(cur.n) + ' payments and receipts in</span></div></div>';
+    var mt2 = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Collected</th><th class="r">Last year</th><th class="r">Change</th><th class="r hide-s">Refunds</th><th class="r hide-s">Payments</th><th class="r">Fully Invoiced SO Total</th></tr></thead><tbody>' +
+      C.months.slice().reverse().map(function (x, k) {
+        var i = C.months.length - 1 - k, c = x.cur, l = x.ly;
+        return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? usd(c.net) : '–') + '</td><td class="r">' + (l ? usd(l.net) : '–') + '</td><td class="r">' + (c && l ? pctTxt(c.net, l.net) : '–') +
+          '</td><td class="r hide-s">' + (c ? usd(c.ref) : '–') + '</td><td class="r hide-s">' + (c ? num(c.n) : '–') + '</td><td class="r">' + (x.inv != null ? usd(x.inv) : '–') + '</td></tr>';
+      }).join('') + '</tbody></table></div>';
+    var st = {};
+    C.people.forEach(function (p) { var s2 = st[p.store] = st[p.store] || { cur: 0, prev: 0, people: [] }; s2.cur += p.cur; s2.prev += p.prev; s2.people.push(p); });
+    var pt = '<div class="tw mtable"><table><thead><tr><th>Store (of who entered it)</th><th class="r">These two weeks</th><th class="r">' + esc(BEFORE.replace(/^t/, 'T')) + '</th><th class="hide-s pl">Entered by</th></tr></thead><tbody>' +
+      Object.keys(st).sort(function (a, b) { return st[b].cur - st[a].cur; }).map(function (k) {
+        return '<tr><td>' + esc(k) + '</td><td class="r">' + usd(st[k].cur) + '</td><td class="r">' + usd(st[k].prev) + '</td><td class="why hide-s pl">' +
+          st[k].people.filter(function (p) { return p.cur || p.prev; }).map(function (p) { return esc(p.name) + ' ' + usd(p.cur); }).join(', ') + '</td></tr>';
+      }).join('') + '</tbody></table></div><p class="sub">Grouped by the store of the person who entered the payment, which is often but not always where the customer bought.</p>';
+    $('collect-more').innerHTML = tiles + fold('collect-months', 'Month by month, with last year', mt2) + fold('collect-people', 'By who entered it', pt);
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('#collect-mode button');
+    if (!b) return;
+    colMode = b.getAttribute('data-m'); collections(trendModel);
+  });
+
   // ---- Customers quoted and their options
   var OPT_C = ['#B9C3C2', '#CDA453', '#A97E28', '#6E4F12'], OPT_L = ['1 option', '2 options', '3 options', '4 or more'];
   var QM_ST = { approved: 'Approved', open: 'Still open', closed: 'Closed' };
@@ -3435,7 +3649,7 @@ var SNAP = __SNAPSHOT_JSON__;
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
-    figures(m); trend(m); quoteMix(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    figures(m); trend(m); quoteMix(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
     buildJump();
   }
   var sel = $('view');
@@ -3484,7 +3698,7 @@ var SNAP = __SNAPSHOT_JSON__;
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
 
   // ---- Jump to a section; the one on screen is marked
-  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-types': 'By SO Type', 's-targets': 'Targets', 's-bridge': 'What changed', 's-break': 'By store',
+  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-types': 'By SO Type', 's-targets': 'Targets', 's-collect': 'Collections', 's-bridge': 'What changed', 's-break': 'By store',
     's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
   function buildJump() {
     $('vp-name').textContent = sel.value;
