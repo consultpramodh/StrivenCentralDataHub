@@ -100,6 +100,9 @@
  * Version 9.4 — the bar with the store picker and section links is the first thing on the page. "Days from Created to
  * Fully Invoiced" shows all job types as one figure and one bar each; a button per job type shows its steps. The fold
  * buttons under charts are solid "Show / Hide" buttons.
+ * Version 9.5 — the page fills wide screens (up to 1800px; charts stretch with it, target cards fill the row), and
+ * charts print their numbers: every column of the trend and SO Type charts (every other one on phones), and the amounts
+ * in the follow-up age bars.
  * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
  * 13-month trend has the same month last year.
  *
@@ -111,7 +114,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.4.0 · 2026-12-15';
+const BWR_VERSION = '9.5.0 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1973,7 +1976,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   html { -webkit-text-size-adjust: 100%; }
   body { margin: 0; background: var(--stone); color: var(--ink);
     font: 400 15px/1.55 Archivo, "Helvetica Neue", Arial, sans-serif; font-variation-settings: "wdth" 100; }
-  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 40px; }
+  .wrap { max-width: 1800px; margin: 0 auto; padding: 0 clamp(20px, 3vw, 56px); }
   button, select { font: inherit; color: inherit; }
   :focus-visible { outline: 2px solid var(--brass-hi); outline-offset: 2px; }
 
@@ -2143,8 +2146,9 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .ag-row:hover .nm { text-decoration: underline; }
   .ag-row.dim { opacity: .38; }
   .ag-row .nm { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ag-row .st { display: flex; gap: 2px; height: 16px; }
-  .ag-row .st i { display: block; height: 100%; }
+  .ag-row .st { display: flex; gap: 2px; height: 20px; }
+  .ag-row .st i { display: block; height: 100%; overflow: hidden; }
+  .ag-row .st i span { display: block; padding: 0 5px; font-size: 11px; line-height: 20px; font-style: normal; font-weight: 650; color: #fff; white-space: nowrap; font-feature-settings: var(--mono-num); }
   .ag-row .st i:first-child { border-radius: 3px 0 0 3px; } .ag-row .st i:last-child { border-radius: 0 3px 3px 0; }
   .ag-row .t { text-align: right; font-size: 13.5px; font-weight: 620; font-feature-settings: var(--mono-num); }
   .ag-h { font-size: 12.5px; color: var(--ink-3); margin: 0 0 8px; }
@@ -2220,7 +2224,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .olist h3 { font-size: 15px; margin: 0 0 8px; }
 
   /* store targets */
-  .tgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .tgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+  .tgrid .tcard.total { grid-column: 1 / -1; }
   .tcard { background: var(--slab); border-radius: 10px; padding: 16px 18px 12px; min-width: 0; }
   .tcard.total { grid-column: 1 / -1; }
   .tcard .hd { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
@@ -2233,6 +2238,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .tcard svg { display: block; width: 100%; height: auto; margin-top: 6px; overflow: visible; }
   .tcard svg text { font-family: inherit; font-feature-settings: var(--mono-num); }
 
+  @media (min-width: 1500px) { .sec { grid-template-columns: 280px minmax(0, 1fr); gap: 40px; } .rail p, .rail .say, .rail .how { max-width: 40ch; } }
   @media (max-width: 1100px) {
     .figs, .figs.n4 { grid-template-columns: repeat(3, 1fr); }
     .fig:nth-child(3n) { border-right: 0; margin-right: 0; }
@@ -2614,7 +2620,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var s = f.series, n = s.length, L = n - 1, ok = s.filter(function (x) { return x != null; });
     var top = Math.max.apply(null, ok.concat(f.hi != null ? [f.hi] : []).concat([f.f === 'pct' ? .1 : 1]));
     var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
-    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520, H = narrow ? 210 : 250, ml = narrow ? 44 : 52, mr = 8, mt = 26, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
+    var W = Math.max(300, Math.min(1700, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520, H = narrow ? 210 : 250, ml = narrow ? 44 : 52, mr = 8, mt = 26, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; };
     var slot = pw / n, bw = Math.min(40, slot * .62);
     var X = function (i) { return ml + slot * i + slot / 2; };
@@ -2654,7 +2660,7 @@ var SNAP = __SNAPSHOT_JSON__;
         } else {
           out += '<rect x="' + (X(i) - bw / 2) + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
         }
-        if (last) out += '<text x="' + X(i) + '" y="' + (y - 8) + '" text-anchor="middle" font-size="14" font-weight="680" fill="var(--ink)">' + fmt(v, f.f) + '</text>';
+        if (last || !narrow || (L - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (y - (last ? 8 : 6)) + '" text-anchor="middle" font-size="' + (last ? 14 : narrow ? 10 : 11.5) + '" font-weight="' + (last ? 680 : 560) + '" fill="' + (last ? 'var(--ink)' : 'var(--ink-2)') + '" stroke="var(--slab)" stroke-width="3" paint-order="stroke">' + fmt(v, f.f) + '</text>';
       }
       if ((L - i) % (narrow ? 4 : 2) === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(short(SNAP.periods[i])) + '</text>';
       out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' +
@@ -2694,7 +2700,7 @@ var SNAP = __SNAPSHOT_JSON__;
     var vals = s.concat(ly).concat(tg || []).filter(function (x) { return x != null; });
     var top = Math.max.apply(null, vals.concat([f.f === 'pct' ? .1 : 1]));
     var tk = ticks(f.f === 'pct' ? Math.min(1, top) : top), ymax = tk[tk.length - 1];
-    var W = Math.max(300, Math.min(900, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560,
+    var W = Math.max(300, Math.min(1700, $('trend').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560,
       H = narrow ? 220 : 260, ml = narrow ? 46 : 54, mr = 8, mt = 30, mb = 40, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(44, slot * .62);
     var X = function (i) { return ml + slot * i + slot / 2; };
@@ -2717,7 +2723,7 @@ var SNAP = __SNAPSHOT_JSON__;
         } else {
           out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(v) + '" width="' + bw + '" height="' + Math.max(1.5, Y(0) - Y(v)) + '" rx="3" fill="' + (last ? 'var(--bar)' : 'var(--steel)') + '"/>';
         }
-        if (!narrow || last) out += '<text x="' + X(i) + '" y="' + (Y(Math.max(v, ly[i] || 0, tg && tg[i] || 0)) - 7) + '" text-anchor="middle" font-size="' + (last ? 13 : 11) + '"' +
+        if (!narrow || last || (L - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (Y(Math.max(v, ly[i] || 0, tg && tg[i] || 0)) - 7) + '" text-anchor="middle" font-size="' + (last ? 13 : 11) + '"' +
           (last ? ' font-weight="680" fill="var(--ink)"' : ' fill="var(--ink-3)"') + '>' + fmt(v, f.f) + '</text>';
       }
       if (ly[i] != null) out += '<line x1="' + (X(i) - bw / 2 - 4) + '" x2="' + (X(i) + bw / 2 + 4) + '" y1="' + Y(ly[i]) + '" y2="' + Y(ly[i]) + '" stroke="#C0703A" stroke-width="3" stroke-linecap="round"/>';
@@ -2768,7 +2774,7 @@ var SNAP = __SNAPSHOT_JSON__;
       '<span class="sub">Earlier two-week periods are paler.</span>';
 
     var tk = ticks(Math.max.apply(null, tot.concat([1]))), ymax = tk[tk.length - 1];
-    var W = Math.max(300, Math.min(900, $('types').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520,
+    var W = Math.max(300, Math.min(1700, $('types').clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 520,
       H = narrow ? 190 : 220, ml = narrow ? 40 : 48, mr = 8, mt = 24, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
     var Y = function (v) { return mt + ph - ph * v / ymax; }, slot = pw / n, bw = Math.min(40, slot * .62);
     var X = function (k) { return ml + slot * k + slot / 2; };
@@ -2785,7 +2791,7 @@ var SNAP = __SNAPSHOT_JSON__;
         out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Y(base + v) + '" width="' + bw + '" height="' + Math.max(1, Y(base) - Y(base + v)) + '" fill="' + (last ? typeCol(x.type, k) : pale(typeCol(x.type, k))) + '"/>';
         base += v;
       });
-      if (last) out += '<text x="' + X(i) + '" y="' + (Y(tot[i]) - 8) + '" text-anchor="middle" font-size="14" font-weight="680" fill="var(--ink)">' + num(tot[i]) + '</text>';
+      if (tot[i] && (last || !narrow || (L - i) % 2 === 0)) out += '<text x="' + X(i) + '" y="' + (Y(tot[i]) - (last ? 8 : 6)) + '" text-anchor="middle" font-size="' + (last ? 14 : narrow ? 10 : 11.5) + '" font-weight="' + (last ? 680 : 560) + '" fill="' + (last ? 'var(--ink)' : 'var(--ink-2)') + '">' + num(tot[i]) + '</text>';
       if ((L - i) % (narrow ? 4 : 2) === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 20) + '" text-anchor="middle" font-size="12" fill="' + (last ? 'var(--ink)' : 'var(--ink-3)') + '"' + (last ? ' font-weight="650"' : '') + '>' + esc(short(SNAP.periods[i])) + '</text>';
       out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' +
         esc((SNAP.periods[i] || '') + ': ' + num(tot[i]) + ' orders (' + t.filter(function (x) { return x.series[i]; }).map(function (x) { return x.type + ' ' + num(x.series[i]); }).join(', ') + ')') + '"/>';
@@ -2990,7 +2996,7 @@ var SNAP = __SNAPSHOT_JSON__;
       a.map(function (r) {
         var segs = r.usd.map(function (v, i) {
           return v > 0 ? '<i style="width:' + (100 * v / mx) + '%;background:' + AGE[i] + '" data-tip="' +
-            esc(REASONS[r.key] + ', ' + AGE_L[i].toLowerCase() + ': ' + usd(v) + ', ' + num(r.n[i]) + (r.n[i] === 1 ? ' order' : ' orders')) + '"></i>' : '';
+            esc(REASONS[r.key] + ', ' + AGE_L[i].toLowerCase() + ': ' + usd(v) + ', ' + num(r.n[i]) + (r.n[i] === 1 ? ' order' : ' orders')) + '">' + (v / mx >= .09 ? '<span>' + usd(v) + '</span>' : '') + '</i>' : '';
         }).join('');
         var dim = chaseState.reason && chaseState.reason !== r.key;
         return '<button class="ag-row' + (dim ? ' dim' : '') + '" data-r="' + r.key + '" aria-pressed="' + (chaseState.reason === r.key) + '">' +
