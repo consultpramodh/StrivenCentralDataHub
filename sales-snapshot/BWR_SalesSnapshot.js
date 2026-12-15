@@ -119,7 +119,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.6.2 · 2026-12-15';
+const BWR_VERSION = '9.7 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -130,6 +130,7 @@ const BWR = {
   ANCHOR_PERIOD_END: '2026-12-13', // a Sunday; periods are 14-day blocks ending on Sundays aligned to this
   FUNNEL_DAYS: 90,                 // close rate and "how long jobs take" look at the last 90 days
   OPTION_DAYS: 14,                 // quotes for one customer written within 14 days of each other are options for one job
+  REVISE_DAYS: 90,                 // a later Approved SO of the same SO Type, within 90 days and at least half the quote, replaced it
   TREND_PERIODS: 13,               // two-week periods in the mini trends (13 = about 6 months)
   MIN_QUOTES_FOR_RATE: 5,          // a 90-day win rate needs at least this many customers quoted
   NORMAL_PERIODS: 6,               // "normal range" = the 6 two-week periods before this one...
@@ -501,22 +502,33 @@ function bwrPrepareRows_(orders, tasks, opts) {
 function bwrMarkOptions_(rows) {
   const byCust = {};
   rows.forEach(o => {
-    o.OptionChosen = false; o.OptionLead = true; o.Options = 1;
-    if (o.CustomerId) (byCust[o.CustomerId] = byCust[o.CustomerId] || []).push(o);
+    o.OptionChosen = false; o.OptionLead = true; o.Options = 1; o.JobFirst = true; o.ReplacedBy = '';
+    const k = o.CustomerId ? o.CustomerId + '|' + o.Segment : '';
+    if (k) (byCust[k] = byCust[k] || []).push(o);
   });
   Object.keys(byCust).forEach(k => {
     const list = byCust[k].sort((a, b) => a.DateCreated < b.DateCreated ? -1 : a.DateCreated > b.DateCreated ? 1 : 0);
     const sets = [];
     list.forEach(o => {
       const last = sets.length ? sets[sets.length - 1] : null;
-      if (last && bwrDaysBetween_(last[last.length - 1].DateCreated, o.DateCreated) <= BWR.OPTION_DAYS) last.push(o);
+      if (last && bwrDaysBetween_(last[last.length - 1].DateCreated, o.DateCreated) <= BWR.OPTION_DAYS) { last.push(o); o.JobFirst = false; }
       else sets.push([o]);
     });
-    sets.forEach(set => {
+    sets.forEach((set, i) => {
       const open = set.filter(o => o.OpenQuote && !o.ApprovedDate);
       if (!open.length) return;
-      const chosen = set.some(o => !!o.ApprovedDate);
+      let chosen = set.some(o => !!o.ApprovedDate);
       const lead = open.reduce((a, b) => b.Total > a.Total || (b.Total === a.Total && b.SOId > a.SOId) ? b : a);
+      if (!chosen) {
+        // A revised quote: a later set for the same customer holds an Approved SO of the same SO Type, written within
+        // REVISE_DAYS of this set and worth at least half its biggest quote. This set was replaced, not left open, and
+        // the revision is the same job, so it does not count as a new job quoted.
+        for (let j = i + 1; j < sets.length && !chosen; j++) {
+          if (bwrDaysBetween_(set[0].DateCreated, sets[j][0].DateCreated) > BWR.REVISE_DAYS) break;
+          const hit = sets[j].filter(o => o.ApprovedDate && o.Type === lead.Type && o.Total >= lead.Total / 2)[0];
+          if (hit) { chosen = true; open.forEach(o => { o.ReplacedBy = hit.Number; }); sets[j][0].JobFirst = false; }
+        }
+      }
       open.forEach(o => { o.OptionChosen = chosen; o.OptionLead = !chosen && o === lead; o.Options = open.length; });
     });
   });
@@ -526,9 +538,9 @@ function bwrIn_(d, r) { return !!d && d >= r.from && d <= r.to; }
 
 /** Orders created / approved / installed / fully invoiced in a date range: {n, usd} each. */
 function bwrActivity_(rows, r) {
-  const out = { created: { n: 0, usd: 0 }, approved: { n: 0, usd: 0 }, installed: { n: 0, usd: 0 }, invoiced: { n: 0, usd: 0 } };
+  const out = { created: { n: 0, usd: 0, jobs: 0 }, approved: { n: 0, usd: 0 }, installed: { n: 0, usd: 0 }, invoiced: { n: 0, usd: 0 } };
   rows.forEach(o => {
-    if (bwrIn_(o.DateCreated, r)) { out.created.n++; out.created.usd += o.Total; }
+    if (bwrIn_(o.DateCreated, r)) { out.created.n++; out.created.usd += o.Total; if (o.JobFirst !== false) out.created.jobs++; }
     if (bwrIn_(o.ApprovedDate, r)) { out.approved.n++; out.approved.usd += o.Total; }
     if (bwrIn_(o.InstalledDate, r)) { out.installed.n++; out.installed.usd += o.Total; }
     if (bwrIn_(o.InvoicedDate, r)) { out.invoiced.n++; out.invoiced.usd += o.Total; }
@@ -847,7 +859,7 @@ function bwrBuildView_(v, ctx) {
     : f === 'usd' ? usd(nr.lo) + '–' + usd(nr.hi) : num(nr.lo) + '–' + num(nr.hi);
   const ok = x => x !== null && x !== undefined && isFinite(x);
   const quoted = v.kind === 'whole' || v.kind === 'sales';
-  const what = v.kind === 'service' ? 'new Service Work Orders' : v.kind === 'online' ? 'new online orders' : 'new quotes (Quoted)';
+  const what = v.kind === 'service' ? 'new Service Work Orders' : v.kind === 'online' ? 'new online orders' : 'jobs quoted';
 
   // Numbers per two-week period (st[L] = this period, st[L - 1] = last period), and the same two weeks last year.
   const statsFor = r => ({ m: bwrActivity_(v.rows, r), q: bwrActivity_(v.quoteRows, r),
@@ -859,7 +871,8 @@ function bwrBuildView_(v, ctx) {
 
   // ---- Key figures
   const K = {
-    quotes: { label: v.kind === 'service' ? 'New Service Work Orders' : v.kind === 'online' ? 'New online orders' : 'New quotes (Quoted)', f: 'n', val: s => s.q.created.n },
+    quotes: { label: v.kind === 'service' ? 'New Service Work Orders' : v.kind === 'online' ? 'New online orders' : 'Jobs quoted', f: 'n',
+      val: s => quoted ? s.q.created.jobs : s.q.created.n },
     yes: { label: 'Customers who Approved, 90 days', f: 'pct', series: closeSeries },
     jobs: { label: 'Orders Approved', f: 'n', val: s => s.m.approved.n },
     avg: { label: 'Average Approved SO', f: 'usd', val: s => s.m.approved.n ? s.m.approved.usd / s.m.approved.n : null },
@@ -899,7 +912,7 @@ function bwrBuildView_(v, ctx) {
   }).filter(x => x.total > 0).sort((x, y) => (y.total - x.total) || x.type.localeCompare(y.type));
 
   // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
-  const qs = st.map(s => s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
+  const qs = st.map(s => quoted ? s.q.created.jobs : s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
   const where = v.kind === 'whole' || v.wide ? 'at the showrooms' : v.kind === 'service' ? 'for Service' : v.kind === 'online' ? 'online' : 'at ' + v.name;
 
   // ---- What changed approved sales: jobs approved × average job, split so the two parts add up exactly
@@ -924,15 +937,16 @@ function bwrBuildView_(v, ctx) {
     b.rows.forEach(o => { (keys[o[b.key]] = keys[o[b.key]] || []).push(o); });
     const rows = Object.keys(keys).map(k => {
       const rs = keys[k], a = bwrActivity_(rs, cur), p = bwrActivity_(rs, prev);
-      const cs = bwrCountsByPeriod_(rs, ctx.periods), nr = bwrNormal_(cs, L, 'n');
-      return { name: k, what: rs[0].Segment === 'sales' ? 'quote' : 'order', cur: a.approved.usd, prev: p.approved.usd, quotes: a.created.n, quotesPrev: p.created.n,
+      const job = rs[0].Segment === 'sales', cs = bwrCountsByPeriod_(rs, ctx.periods, job), nr = bwrNormal_(cs, L, 'n');
+      return { name: k, what: job ? 'job quoted' : 'order', cur: a.approved.usd, prev: p.approved.usd,
+        quotes: job ? a.created.jobs : a.created.n, quotesPrev: job ? p.created.jobs : p.created.n, rawQuotes: job ? a.created.n : null,
         lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
     }).filter(x => x.quotes + x.quotesPrev + x.cur + x.prev > 0).sort((x, y) => (y.cur - x.cur) || (y.quotes - x.quotes));
     breakdown = { by: b.title, key: b.key, rows: rows.slice(0, BWR.MAX_BREAKDOWN) };
   }
   let others = null;
   if (v.others) {
-    const os = st.map(s => s.other.created.n), oNr = bwrNormal_(os, L, 'n');
+    const os = st.map(s => s.other.created.jobs), oNr = bwrNormal_(os, L, 'n');
     others = { n: os[L], prev: os[L - 1], lo: oNr ? oNr.lo : null, hi: oNr ? oNr.hi : null, dir: bwrVsNormal_(os[L], oNr) };
   }
 
@@ -971,7 +985,7 @@ function bwrBuildView_(v, ctx) {
     const st = {};
     v.rows.forEach(o => { const x = bwrOpenStage_(o, ctx.asOf); if (x) { const t = st[x.stage] = st[x.stage] || { n: 0, usd: 0 }; t.n++; t.usd += o.Total; } });
     const openQ = v.rows.filter(o => o.OpenQuote && !o.ApprovedDate && !o.Closed);
-    pipeline = { stages: st, quotes: openQ.length, chosen: openQ.filter(o => o.OptionChosen).length,
+    pipeline = { stages: st, quotes: openQ.length, chosen: openQ.filter(o => o.OptionChosen).length, replaced: openQ.filter(o => o.ReplacedBy).length,
       extra: openQ.filter(o => !o.OptionChosen && !o.OptionLead).length };
   }
 
@@ -1025,7 +1039,8 @@ function bwrBuildView_(v, ctx) {
   let title;
   if (qDir === null) title = 'The last two weeks ' + where + '.';
   else title = (qDir < 0 ? 'A slow two weeks ' : qDir > 0 ? 'A busy two weeks ' : 'A normal two weeks ') + where + '.';
-  let text = num(qs[L]) + ' ' + what + ' were created';
+  let text = quoted ? num(qs[L]) + ' jobs were quoted' + (S.q.created.n > qs[L] ? ' (' + num(S.q.created.n) + ' quotes, counting each customer’s options once)' : '')
+    : num(qs[L]) + ' ' + what + ' were created';
   text += qNr ? (qDir < 0 ? ', fewer than the usual ' : qDir > 0 ? ', more than the usual ' : ', about the usual ') + fmtRange(qNr, 'n') + '.'
     : ' (' + num(qs[L - 1]) + ' the two weeks before).';
   const a = v.kind === 'online' ? S.m.created.usd : m1.usd, c = v.kind === 'online' ? Sp.m.created.usd : m0.usd;
@@ -1043,7 +1058,7 @@ function bwrBuildView_(v, ctx) {
   return {
     name: v.name, kind: v.kind,
     headline: { title: title, text: text, slow: qDir },
-    figNote: v.kind === 'whole' ? 'New quotes and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
+    figNote: v.kind === 'whole' ? 'Jobs quoted and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
       'Orders Approved, SO totals and Fully Invoiced count every sales order, split into Sales, Service (Service Work Orders) and Online.' : '',
     figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, timing: timing, chase: chase,
     aging: aging, pipeline: pipeline, monthly: monthly, targets: targets,
@@ -1132,11 +1147,11 @@ function bwrRoundLike_(x, f) {
   if (f === 'usd') { if (x < 1000) return Math.round(x); const p = Math.pow(10, Math.floor(Math.log10(x)) - 2); return Math.round(x / p) * p; }
   return Math.round(x);
 }
-/** Orders created in each of the (back-to-back, 14-day) periods. */
-function bwrCountsByPeriod_(rows, periods) {
+/** Orders created in each of the (back-to-back, 14-day) periods; with jobs, only the first quote of each job. */
+function bwrCountsByPeriod_(rows, periods, jobs) {
   const out = periods.map(() => 0), first = periods[0].from, last = periods[periods.length - 1].to;
   rows.forEach(o => {
-    if (o.DateCreated < first || o.DateCreated > last) return;
+    if (o.DateCreated < first || o.DateCreated > last || (jobs && o.JobFirst === false)) return;
     out[Math.floor(bwrDaysBetween_(first, o.DateCreated) / BWR.PERIOD_DAYS)]++;
   });
   return out;
@@ -2479,15 +2494,15 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     <details>
       <summary>How these numbers are worked out</summary>
       <ul>
-        <li>New quotes are sales orders created in Striven (status Quoted or Pending Approval when created). Approved uses Striven's "Approved On" date; Service Work Orders count from the day they went In Progress when Striven's report gives that date, otherwise from the day they were created.</li>
+        <li>Jobs quoted: sales orders created in Striven (status Quoted or Pending Approval when created), with a customer's options for one job counted once (see Quote options below). Approved uses Striven's "Approved On" date; Service Work Orders count from the day they went In Progress when Striven's report gives that date, otherwise from the day they were created.</li>
         <li>Customers who Approved: of the customers quoted in the last 90 days, the share who Approved at least one quote. A customer with several quotes counts once. Recent quotes have had less time to be answered, so this rises a little as they are decided.</li>
         <li>Approved SO Total = Orders Approved × the Average Approved SO. "What changed the Approved SO Total" splits the change between those two.</li>
-        <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means new quotes fell below it.</li>
+        <li>The normal range is the average of the six two-week periods before, plus or minus the usual swing. "Slow" means jobs quoted fell below it.</li>
         <li>Task dates: install, delivery, service and go-back tasks from Striven, dated by their Start Date (the day on site) once marked Done. An install counts as Done when its Installation Status is "Completely Done". Fully Invoiced means the invoiced total reached the SO Total.</li>
         <li>Days from Created to Fully Invoiced: jobs Fully Invoiced in the last 90 days, one set per SO Type and kind of work, so the step averages add up to the whole job. Typical = the median job.</li>
         <li>The monthly trend compares each month with the same month a year earlier; this month is compared day for day (the 1st to the last sync). A month shows no comparison when the Hub holds no data for it a year earlier.</li>
         <li>Store targets for Approved SO Total: the same month last year + 10%, unless an annual target is set in the Hub tab BWR_TARGETS (then spread over the months in last year’s pattern). On target = projected month end within ±5% of the target.</li>
-        <li>Quote options: quotes for one customer created within 14 days of each other count as options for one job. Once one is Approved, the others are not counted as open; until then the set counts once, at its biggest quote. This applies to open quotes and to "Quoted, not Approved".</li>
+        <li>Quote options: quotes for one customer created within 14 days of each other count as options for one job. Once one is Approved, the others are not counted as open; until then the set counts once, at its biggest quote. A revised quote counts the same way: when the customer later Approves a sales order of the same SO Type, within 90 days and worth at least half the quote, the older quote is treated as replaced. This applies to jobs quoted, open quotes and "Quoted, not Approved". The close rate ("Customers who Approved") already counts each customer once.</li>
         <li>Sales or Service is decided by the SO type: a Service Work Order is Service, whoever wrote it; every other type is Sales. An order with no type falls back to its sales rep's store. Online orders are the ones named "Online Order #".</li>
         <li>Showrooms (Sales) are all stores; Sales-type orders written by the Service team show as "Service team sales". Orders to chase are worked out every night.</li>
       </ul>
@@ -2893,7 +2908,7 @@ var SNAP = __SNAPSHOT_JSON__;
       usd(sold) + ' Approved but not yet Fully Invoiced (' + num(soldN) + (soldN === 1 ? ' order' : ' orders') + '). ' +
       (old ? usd(old) + ' (' + Math.round(100 * old / tot) + '%) has been open ' + (SNAP.ageBands || [0, 0, 0, 180])[3] + ' days or more.' : '') : 'No open sales orders.';
     var why = [];
-    if (p.chosen) why.push(num(p.chosen) + (p.chosen === 1 ? ' option was' : ' options were') + ' left out because the customer Approved another');
+    if (p.chosen) why.push(num(p.chosen) + (p.chosen === 1 ? ' option was' : ' options were') + ' left out because the customer Approved another' + (p.replaced ? ' (' + num(p.replaced) + ' of them later, as a revised quote)' : ''));
     if (p.extra) why.push(num(p.extra) + ' smaller ' + (p.extra === 1 ? 'option is' : 'options are') + ' counted with their biggest one');
     $('pipe-how').textContent = 'Every open sales order as of today, of any age. Age counts from Created for quotes, from Approved On for Approved orders, and from the task’s Done date for "Done, not Fully Invoiced". ' +
       'Quotes for one customer created within 14 days of each other are options for one job.' + (why.length ? ' ' + why.join('; ') + '.' : '') + ' Tap a cell to list its sales orders.';
@@ -3159,10 +3174,11 @@ var SNAP = __SNAPSHOT_JSON__;
     var drops = rows.filter(function (r) { return r.prev - r.cur > 0; }).sort(function (a, b) { return (b.prev - b.cur) - (a.prev - a.cur); });
     if (rows.length > 1 && drops.length) say += 'Biggest drop: ' + drops[0].name + ', down ' + usd(drops[0].prev - drops[0].cur) + '. ';
     var low = rows.filter(function (r) { return r.dir === -1; }).map(function (r) { return r.name; });
-    if (low.length) say += 'Fewer ' + (rows.some(function (r) { return r.what === 'order'; }) ? 'quotes or orders' : 'quotes') + ' than normal: ' + list(low) + '.';
-    else if (rows.some(function (r) { return r.dir != null; })) say += (isStore ? 'Every store' : 'Everyone') + ' had a normal number of quotes or more.';
+    var qn = rows.some(function (r) { return r.what === 'order'; }) ? 'jobs quoted or orders' : 'jobs quoted';
+    if (low.length) say += 'Fewer ' + qn + ' than normal: ' + list(low) + '.';
+    else if (rows.some(function (r) { return r.dir != null; })) say += (isStore ? 'Every store' : 'Everyone') + ' had a normal number of ' + qn + ' or more.';
     if (m.others && m.others.dir != null) {
-      say += ' The other showrooms were ' + ['below', 'within', 'above'][m.others.dir + 1] + ' their normal (' + num(m.others.n) + ' quotes, normally ' +
+      say += ' The other showrooms were ' + ['below', 'within', 'above'][m.others.dir + 1] + ' their normal (' + num(m.others.n) + ' jobs quoted, normally ' +
         range(m.others.lo, m.others.hi, 'n') + ')' + (m.others.dir >= 0 && m.headline.slow === -1 ? ', so it was not the whole market.' : '.');
     }
     $('break-say').textContent = say;
@@ -3170,11 +3186,12 @@ var SNAP = __SNAPSHOT_JSON__;
     var qx = Math.max.apply(null, rows.map(function (r) { return Math.max(r.quotes, r.hi || 0); }).concat([1])) * 1.08;
     function dot(r) {
       var P = function (v) { return Math.max(0, Math.min(100, 100 * v / qx)); };
-      var w = r.what || 'quote', tip = r.name + ': ' + num(r.quotes) + ' ' + w + (r.quotes === 1 ? '' : 's') + (r.lo == null ? '' : ', normally ' + range(r.lo, r.hi, 'n'));
+      var tip = r.name + ': ' + num(r.quotes) + ' ' + qWord(r, r.quotes) + (r.rawQuotes > r.quotes ? ' (' + num(r.rawQuotes) + ' quotes)' : '') + (r.lo == null ? '' : ', normally ' + range(r.lo, r.hi, 'n'));
       return '<div class="rd" data-tip="' + esc(tip) + '"><span class="ax"></span>' +
         (r.lo == null ? '' : '<span class="band" style="left:' + P(r.lo) + '%;width:' + Math.max(1, P(r.hi) - P(r.lo)) + '%"></span>') +
         '<span class="dot ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '" style="left:' + P(r.quotes) + '%"></span></div>';
     }
+    function qWord(r, n) { return r.what === 'job quoted' ? (n === 1 ? 'job quoted' : 'jobs quoted') : (r.what || 'quote') + (n === 1 ? '' : 's'); }
     var KEY = { Unit: A.unit, Store: A.store, Rep: A.rep }[m.breakdown.key] || A.unit, mine = apprFor(m);
     if (brk.name && !rows.some(function (r) { return r.name === brk.name; })) brk = { name: null, p: 1, all: false };
     function olist(r) {
@@ -3189,14 +3206,13 @@ var SNAP = __SNAPSHOT_JSON__;
           : '<p class="sub">No orders approved.</p>') + '</div>';
     }
     $('break').innerHTML = '<div class="plot"><p class="sub bhint">Tap a ' + (m.breakdown.key === 'Rep' ? 'Sales Rep' : 'store') + ' to list its approved sales orders.</p><div class="rows">' + rows.map(function (r) {
-      var q = num(r.quotes) + (r.quotes === 1 ? ' quote' : ' quotes');
       var usual = r.lo == null ? '' : 'normally ' + range(r.lo, r.hi, 'n');
       var on = brk.name === r.name;
       return '<div class="row brk' + (on ? ' on' : '') + '" role="button" tabindex="0" aria-expanded="' + on + '" data-n="' + esc(r.name) + '"><div class="nm" title="' + esc(r.name) + '">' + esc(r.name) + '</div>' +
         '<div class="pair">' +
         '<div class="ln" data-tip="' + esc(r.name + ', these two weeks: ' + usd(r.cur)) + '"><i class="now" style="width:' + (100 * r.cur / mx) + '%"></i><span>' + usd(r.cur) + '</span></div>' +
         '<div class="ln" data-tip="' + esc(r.name + ', ' + BEFORE + ': ' + usd(r.prev)) + '"><i class="was" style="width:' + (100 * r.prev / mx) + '%"></i><span class="dim">' + usd(r.prev) + '</span></div></div>' +
-        '<div class="q"><span class="qn"><b>' + num(r.quotes) + '</b> ' + (r.what || 'quote') + (r.quotes === 1 ? '' : 's') + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
+        '<div class="q"><span class="qn"' + (r.rawQuotes > r.quotes ? ' data-tip="' + esc(num(r.rawQuotes) + ' quotes; a customer’s options for one job count once') + '"' : '') + '><b>' + num(r.quotes) + '</b> ' + qWord(r, r.quotes) + '</span>' + dot(r) + '<span class="sub ' + (r.dir < 0 ? 'low' : r.dir > 0 ? 'high' : '') + '">' +
         (r.dir < 0 ? 'Fewer than normal (' + range(r.lo, r.hi, 'n') + ')' : r.dir > 0 ? 'More than normal (' + range(r.lo, r.hi, 'n') + ')' : esc(usual)) + '</span></div></div>' +
         (on ? olist(r) : '');
     }).join('') + '</div></div>';
@@ -3366,7 +3382,7 @@ var SNAP = __SNAPSHOT_JSON__;
     SNAP.views.forEach(function (v) { var g = groupOf(v); if (!groups[g]) { groups[g] = []; order.push(g); } groups[g].push(v); });
     vpPanel.innerHTML = order.map(function (g) {
       return '<div class="vp-g"><h4>' + esc(g) + '</h4><div class="vp-grid">' + groups[g].map(vpOption).join('') + '</div></div>';
-    }).join('') + '<p class="sub" style="margin:12px 0 0">Approved SO Total these two weeks, against the two before. A red dot = fewer new quotes than normal, green = more.</p>';
+    }).join('') + '<p class="sub" style="margin:12px 0 0">Approved SO Total these two weeks, against the two before. A red dot = fewer jobs quoted than normal, green = more.</p>';
     Array.prototype.forEach.call(vpPanel.querySelectorAll('.vp-opt'), function (b) {
       b.addEventListener('click', function () { vpClose(); if (sel.value !== b.getAttribute('data-v')) { sel.value = b.getAttribute('data-v'); sel.dispatchEvent(new Event('change')); } });
     });
