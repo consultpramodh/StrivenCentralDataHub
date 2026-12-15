@@ -119,7 +119,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '9.7 · 2026-12-15';
+const BWR_VERSION = '9.8 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -502,7 +502,7 @@ function bwrPrepareRows_(orders, tasks, opts) {
 function bwrMarkOptions_(rows) {
   const byCust = {};
   rows.forEach(o => {
-    o.OptionChosen = false; o.OptionLead = true; o.Options = 1; o.JobFirst = true; o.ReplacedBy = '';
+    o.OptionChosen = false; o.OptionLead = true; o.Options = 1; o.JobFirst = true; o.ReplacedBy = ''; o.JobId = o.SOId;
     const k = o.CustomerId ? o.CustomerId + '|' + o.Segment : '';
     if (k) (byCust[k] = byCust[k] || []).push(o);
   });
@@ -511,7 +511,7 @@ function bwrMarkOptions_(rows) {
     const sets = [];
     list.forEach(o => {
       const last = sets.length ? sets[sets.length - 1] : null;
-      if (last && bwrDaysBetween_(last[last.length - 1].DateCreated, o.DateCreated) <= BWR.OPTION_DAYS) { last.push(o); o.JobFirst = false; }
+      if (last && bwrDaysBetween_(last[last.length - 1].DateCreated, o.DateCreated) <= BWR.OPTION_DAYS) { last.push(o); o.JobFirst = false; o.JobId = last[0].JobId; }
       else sets.push([o]);
     });
     sets.forEach((set, i) => {
@@ -526,7 +526,10 @@ function bwrMarkOptions_(rows) {
         for (let j = i + 1; j < sets.length && !chosen; j++) {
           if (bwrDaysBetween_(set[0].DateCreated, sets[j][0].DateCreated) > BWR.REVISE_DAYS) break;
           const hit = sets[j].filter(o => o.ApprovedDate && o.Type === lead.Type && o.Total >= lead.Total / 2)[0];
-          if (hit) { chosen = true; open.forEach(o => { o.ReplacedBy = hit.Number; }); sets[j][0].JobFirst = false; }
+          if (hit) {
+            chosen = true; open.forEach(o => { o.ReplacedBy = hit.Number; });
+            sets[j][0].JobFirst = false; sets[j].forEach(o => { o.JobId = set[0].JobId; });
+          }
         }
       }
       open.forEach(o => { o.OptionChosen = chosen; o.OptionLead = !chosen && o === lead; o.Options = open.length; });
@@ -911,6 +914,9 @@ function bwrBuildView_(v, ctx) {
       total: cs.reduce((x, y) => x + y, 0), lo: nr ? nr.lo : null, hi: nr ? nr.hi : null, dir: bwrVsNormal_(cs[L], nr) };
   }).filter(x => x.total > 0).sort((x, y) => (y.total - x.total) || x.type.localeCompare(y.type));
 
+  // ---- Customers and options: who was quoted these two weeks, and how many options each job got
+  const quoteMix = quoted ? bwrQuoteMix_(v.quoteRows, cur, prev) : null;
+
   // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
   const qs = st.map(s => quoted ? s.q.created.jobs : s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
   const where = v.kind === 'whole' || v.wide ? 'at the showrooms' : v.kind === 'service' ? 'for Service' : v.kind === 'online' ? 'online' : 'at ' + v.name;
@@ -1061,7 +1067,7 @@ function bwrBuildView_(v, ctx) {
     figNote: v.kind === 'whole' ? 'Jobs quoted and "Customers who Approved" count Sales only: Service Work Orders and online orders are not quoted. ' +
       'Orders Approved, SO totals and Fully Invoiced count every sales order, split into Sales, Service (Service Work Orders) and Online.' : '',
     figures: figures, byType: byType, bridge: bridge, bridgeNote: bridgeNote, breakdown: breakdown, others: others, timing: timing, chase: chase,
-    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets,
+    aging: aging, pipeline: pipeline, monthly: monthly, targets: targets, quoteMix: quoteMix,
     openFilter: { seg: v.kind === 'whole' ? null : v.kind === 'online' ? 'online' : v.kind === 'service' ? 'service' : 'sales', store: v.wide || v.kind !== 'sales' ? null : v.name },
   };
 }
@@ -1147,6 +1153,37 @@ function bwrRoundLike_(x, f) {
   if (f === 'usd') { if (x < 1000) return Math.round(x); const p = Math.pow(10, Math.floor(Math.log10(x)) - 2); return Math.round(x / p) * p; }
   return Math.round(x);
 }
+/**
+ * Quotes, jobs and customers for the jobs first quoted in `cur` (and the counts for `prev`), and how many options
+ * (quotes) each job got, counting options written later for the same job. dist = jobs with 1, 2, 3 and 4+ options.
+ * multi = the jobs with more than one option, most options first:
+ * {cust, cid, n, big, status: 'approved' | 'open' | 'closed', so: [[SOId, Number, Total, approved 1/0], ...]}.
+ */
+function bwrQuoteMix_(rows, cur, prev) {
+  const byJob = {};
+  rows.forEach(o => { (byJob[o.JobId] = byJob[o.JobId] || []).push(o); });
+  const count = r => {
+    const made = rows.filter(o => bwrIn_(o.DateCreated, r)), fresh = made.filter(o => o.JobFirst !== false), cust = {};
+    fresh.forEach(o => { cust[o.CustomerId || ('#' + o.SOId)] = 1; });
+    // Quotes created now for jobs first quoted before (a late option or a revision)
+    const older = made.filter(o => o.JobFirst === false && (byJob[o.JobId] || []).some(x => x.JobFirst !== false && x.DateCreated < r.from)).length;
+    return { quotes: made.length, jobs: fresh.length, customers: Object.keys(cust).length, older: older };
+  };
+  const now = count(cur), before = count(prev), dist = [0, 0, 0, 0], multi = [];
+  Object.keys(byJob).forEach(k => {
+    const list = byJob[k], first = list.filter(o => o.JobFirst !== false)[0];
+    if (!first || !bwrIn_(first.DateCreated, cur)) return;
+    dist[Math.min(list.length, 4) - 1]++;
+    if (list.length < 2) return;
+    const won = list.filter(o => o.ApprovedDate), open = list.some(o => o.OpenQuote && !o.ApprovedDate && !o.Closed);
+    multi.push({ cust: first.Customer || '(no name)', cid: first.CustomerId || '', n: list.length,
+      big: Math.max.apply(null, list.map(o => o.Total)), status: won.length ? 'approved' : open ? 'open' : 'closed',
+      so: list.sort((a, b) => b.Total - a.Total).slice(0, 8).map(o => [o.SOId, o.Number, Math.round(o.Total), o.ApprovedDate ? 1 : 0]) });
+  });
+  multi.sort((a, b) => (b.n - a.n) || (b.big - a.big));
+  return { now: now, before: before, dist: dist, multiN: multi.length, multi: multi.slice(0, 40) };
+}
+
 /** Orders created in each of the (back-to-back, 14-day) periods; with jobs, only the first quote of each job. */
 function bwrCountsByPeriod_(rows, periods, jobs) {
   const out = periods.map(() => 0), first = periods[0].from, last = periods[periods.length - 1].to;
@@ -2247,6 +2284,22 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .olist { margin-top: 18px; }
   .olist h3 { font-size: 15px; margin: 0 0 8px; }
 
+  /* customers quoted and their options */
+  .qtiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .qt { background: #fff; border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .qt .l { font-size: 12.5px; color: var(--ink-3); } .qt b { font-size: 24px; font-weight: 620; font-feature-settings: var(--mono-num); }
+  .qt .c { font-size: 12.5px; font-weight: 650; color: var(--ink-3); } .qt .c.up { color: var(--good); } .qt .c.down { color: var(--bad); }
+  .qt .w { font-size: 12px; color: var(--ink-3); }
+  .qh { font-size: 14px; margin: 18px 0 8px; } .qbar + .ag-key { margin-top: 10px; }
+  .qbar { display: flex; height: 26px; border-radius: 6px; overflow: hidden; background: #E4E9E8; }
+  .qbar i { display: flex; align-items: center; justify-content: center; min-width: 2px; }
+  .qbar i span { font-size: 12px; font-weight: 650; color: #fff; font-style: normal; } .qbar i span.dk { color: var(--ink); }
+  table.qm th + th, table.qm td + td { padding-left: 18px; } table.qm .qn { font-weight: 650; color: var(--ink); }
+  table.qm td.days { white-space: nowrap; }
+  .qs { font-size: 12px; font-weight: 650; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+  .qs.approved { background: rgba(45,122,85,.13); color: var(--good); } .qs.open { background: rgba(205,164,83,.2); color: #7A5A16; } .qs.closed { background: rgba(46,62,71,.1); color: var(--ink-3); }
+  @media (max-width: 700px) { .qtiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
   /* store targets */
   .tgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
   .tgrid .tcard.total { grid-column: 1 / -1; }
@@ -2306,6 +2359,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     table.cards td { border: 0; padding: 0; }
     table.cards td.c { grid-column: 1; grid-row: 1; } table.cards td.r { grid-column: 2; grid-row: 1; text-align: right; }
     table.cards td.why { grid-column: 1; grid-row: 2; color: var(--ink-2); font-size: 13px; } table.cards td.days { grid-column: 2; grid-row: 2; text-align: right; font-size: 13px; }
+    table.qm td + td { padding-left: 0; }
     .figs, .figs.n4 { grid-template-columns: repeat(2, 1fr); }
     .fig:nth-child(3n) { border-right: 1px solid var(--iron-line); margin-right: 22px; }
     .fig:nth-child(2n) { border-right: 0; margin-right: 0; }
@@ -2443,6 +2497,12 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <div class="key" id="trend-key"></div></div>
     <div><div class="seg" id="trend-mode" role="group" aria-label="Period"></div>
       <div class="tabs" id="trend-tabs" role="tablist" aria-label="Measure"></div><div class="plot tc" id="trend"></div><div id="trend-table"></div></div>
+  </section>
+  <section class="sec" id="s-quotes">
+    <div class="rail"><h2>Customers quoted, and their options</h2>
+      <p class="say" id="quotes-say"></p>
+      <details class="hw"><summary>How this is worked out</summary><p class="how">Jobs first quoted these two weeks. A customer’s quotes written within 14 days of each other are options for one job, and a revised quote the customer later Approved counts with the job it replaced. Options written after the two weeks still count with their job. Customers = different customers with a new job quoted these two weeks; one customer can have more than one job.</p></details></div>
+    <div class="plot" id="quotes"></div>
   </section>
   <section class="sec" id="s-types">
     <div class="rail"><h2>Sales orders created, by SO Type</h2>
@@ -3108,6 +3168,36 @@ var SNAP = __SNAPSHOT_JSON__;
       }).join('') + '</tbody></table>';
   }
 
+  // ---- Customers quoted and their options
+  var OPT_C = ['#B9C3C2', '#CDA453', '#A97E28', '#6E4F12'], OPT_L = ['1 option', '2 options', '3 options', '4 or more'];
+  var QM_ST = { approved: 'Approved', open: 'Still open', closed: 'Closed' };
+  function quoteMix(m) {
+    var q = m.quoteMix, sec = $('s-quotes');
+    if (!q || !q.now.quotes) { sec.style.display = 'none'; return; }
+    sec.style.display = '';
+    var N = q.now, B = q.before, jobs = q.dist.reduce(function (x, y) { return x + y; }, 0) || 1;
+    var multiPct = Math.round(100 * (jobs - q.dist[0]) / jobs);
+    $('quotes-say').textContent = num(N.customers) + ' customers were quoted these two weeks, for ' + num(N.jobs) + ' jobs and ' + num(N.quotes) + ' quotes' + (N.older ? ' (' + num(N.older) + ' of them added to jobs first quoted earlier)' : '') + '. ' +
+      (q.multiN ? num(q.multiN) + (q.multiN === 1 ? ' job (' : ' jobs (') + multiPct + '%) got more than one option.' : 'Every job got a single quote.');
+    var chg = function (a, b) { var d = a - b; return d ? '<span class="c ' + (d > 0 ? 'up' : 'down') + '">' + (d > 0 ? '▲ ' : '▼ ') + num(Math.abs(d)) + '</span>' : '<span class="c">same</span>'; };
+    var tile = function (l, a, b) { return '<div class="qt"><span class="l">' + l + '</span><b>' + num(a) + '</b>' + chg(a, b) + '<span class="w">was ' + num(b) + '</span></div>'; };
+    var tiles = '<div class="qtiles">' + tile('Customers', N.customers, B.customers) + tile('Jobs quoted', N.jobs, B.jobs) + tile('Quotes', N.quotes, B.quotes) +
+      '<div class="qt"><span class="l">Quotes per job</span><b>' + (N.jobs ? (N.quotes / N.jobs).toFixed(2) : '–') + '</b><span class="w">was ' + (B.jobs ? (B.quotes / B.jobs).toFixed(2) : '–') + '</span></div></div>';
+    var bar = '<div class="qbar" role="img" aria-label="' + esc(q.dist.map(function (n, i) { return OPT_L[i] + ': ' + n + ' jobs'; }).join(', ')) + '">' + q.dist.map(function (n, i) {
+      var w = 100 * n / jobs;
+      return n ? '<i style="width:' + w + '%;background:' + OPT_C[i] + '" data-tip="' + esc(OPT_L[i] + ': ' + num(n) + (n === 1 ? ' job' : ' jobs')) + '">' + (w >= 7 ? '<span' + (i ? '' : ' class="dk"') + '>' + num(n) + '</span>' : '') + '</i>' : '';
+    }).join('') + '</div><div class="ag-key">' + OPT_L.map(function (l, i) { return '<span><i style="background:' + OPT_C[i] + '"></i>' + l + ' <b>' + num(q.dist[i]) + '</b></span>'; }).join('') + '</div>';
+    var list = q.multi.length ? fold('quote-opts', 'Customers with more than one option (' + num(q.multiN) + ')',
+      '<table class="cards qm"><thead><tr><th>Customer</th><th>Options (biggest first)</th><th class="r">Biggest</th><th class="days">Now</th></tr></thead><tbody>' +
+      q.multi.map(function (j) {
+        return '<tr><td class="c"><b>' + to('customer', j.cid, esc(j.cust), 'Open ' + j.cust + ' in Striven') + '</b></td><td class="why"><b class="qn">' + num(j.n) + ' options:</b> ' +
+          j.so.map(function (o) { return to('order', o[0], (o[3] ? '<b>' : '') + 'SO ' + esc(o[1]) + (o[3] ? ' ✓</b>' : ''), 'Open sales order ' + o[1] + ' in Striven (' + usd(o[2]) + ')'); }).join(', ') +
+          (j.n > j.so.length ? ' +' + (j.n - j.so.length) : '') + '</td><td class="r">' + usd(j.big) + '</td><td class="days"><span class="qs ' + j.status + '">' + QM_ST[j.status] + '</span></td></tr>';
+      }).join('') + '</tbody></table>' + (q.multiN > q.multi.length ? '<p class="sub">Showing the ' + num(q.multi.length) + ' with the most options.</p>' : '') +
+      '<p class="sub">✓ = the option the customer Approved.</p>') : '';
+    $('quotes').innerHTML = tiles + '<h3 class="qh">Options per job</h3>' + bar + list;
+  }
+
   // ---- What changed the Approved SO Total: Orders Approved × Average Approved SO = Approved SO Total, what drove it, the biggest orders
   function bridge(m) {
     var sec = $('s-bridge'), el = $('bridge');
@@ -3345,7 +3435,7 @@ var SNAP = __SNAPSHOT_JSON__;
     $('lede').textContent = m.headline.text;
     document.title = name + ' | Sales Snapshot';
     pipeState = { by: 'stage', cell: null, all: false };
-    figures(m); trend(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
+    figures(m); trend(m); quoteMix(m); types(m); targets(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
     buildJump();
   }
   var sel = $('view');
@@ -3394,7 +3484,7 @@ var SNAP = __SNAPSHOT_JSON__;
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') vpClose(true); });
 
   // ---- Jump to a section; the one on screen is marked
-  var JUMP = { 's-trend': 'Trend', 's-types': 'By SO Type', 's-targets': 'Targets', 's-bridge': 'What changed', 's-break': 'By store',
+  var JUMP = { 's-trend': 'Trend', 's-quotes': 'Quotes', 's-types': 'By SO Type', 's-targets': 'Targets', 's-bridge': 'What changed', 's-break': 'By store',
     's-steps': 'Job timing', 's-pipe': 'Open orders', 's-chase': 'Follow up' };
   function buildJump() {
     $('vp-name').textContent = sel.value;
