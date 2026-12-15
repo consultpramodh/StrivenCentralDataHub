@@ -125,7 +125,8 @@
  * Version 10.3 — Service view: "Parts and accessories sold by Service" — top 25 items (or all) on Service Work Orders this year so far
  * against the same days last year, split into parts and accessories / labour and charges. Needs the SO Type "Service
  * Work Order" in the sales order lines report; until then the section says so. Service lines stay out of the showroom
- * units. 10.3.1: on Service orders, a PROMO line sold at a price (Early Bird offer) counts as a service, and a line with
+ * units. 10.4: the Units sold chart shows last year as a slim bar beside each month (numbers sit on their own bar,
+ * the change is under the month); Month by month adds Sales and the Fully Invoiced SO Total with last year. 10.3.1: on Service orders, a PROMO line sold at a price (Early Bird offer) counts as a service, and a line with
  * no category that is not a visit, labour or a fee counts as a part. Fix: the five headline figures of the Service view no longer push the page sideways on phones.
  *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
@@ -136,7 +137,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.3.1 · 2026-12-15';
+const BWR_VERSION = '10.4 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1703,7 +1704,8 @@ const BWR_R = {
     Cost: ['ItemCost', 'Item Cost', 'Cost'],
     Price: ['ItemPrice', 'Item Price', 'Price'],
     // Optional, for "Invoiced" units: the order's last invoiced date and invoiced total (fully invoiced = total reached)
-    InvoicedOn: ['SalesOrderLastInvoicedDate', 'Sales Order: Last Invoiced Date', 'Last Invoiced Date'],
+    InvoicedOn: ['SalesOrderLastInvoicedDate', 'Sales Order: Last Invoiced Date', 'Last Invoiced Date', 'SalesOrderLastInvoiceDate', 'SalesOrderLastInvoicedOn',
+      'SalesOrderInvoicedDate', 'SalesOrderInvoicedOn', 'SalesOrderInvoiceDate', 'SalesOrderFullyInvoicedDate', 'SalesOrderFullyInvoicedOn', 'SalesOrderDateInvoiced'],
     InvoicedTotal: ['SalesOrderInvoicedTotal', 'Sales Order: Invoiced Total', 'Invoiced Total'],
     Total: ['SalesOrderTotal', 'Sales Order: Total', 'SO Total'],
   },
@@ -2780,7 +2782,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   #units-more td.inm .sub { display: block; }
   .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
   .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
-  .seg button[disabled] { opacity: .45; cursor: not-allowed; }
+  .seg button[disabled] { opacity: .45; cursor: not-allowed; } .ubnote { margin: -2px 0 10px; font-size: 12px; } .ubnote:empty { display: none; } .uchg { margin: 2px 0 0; text-align: right; font-size: 11.5px; }
   .skuc { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
   .skuc input, .skuc select { font: inherit; font-size: 14px; padding: 7px 10px; border: 1px solid #C9D3D2; border-radius: 6px; background: #fff; color: var(--ink); }
   .skuc input { flex: 1 1 220px; min-width: 0; } .skut { margin: 4px 0 8px; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
@@ -3013,7 +3015,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <p class="say" id="units-say"></p>
       <details class="hw"><summary>How this is worked out</summary><p class="how" id="units-how"></p></details>
       <div class="key" id="units-key"></div></div>
-    <div><div class="ubar"><div class="seg" id="units-basis" role="group" aria-label="Count"></div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div></div>
+    <div><div class="ubar"><div class="seg" id="units-basis" role="group" aria-label="Count"></div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div></div><p class="sub ubnote" id="units-bnote"></p>
       <div class="plot tc" id="units"></div><div id="units-more"></div></div>
   </section>
   <section class="sec" id="s-svcitems" data-nosvc>
@@ -3785,7 +3787,8 @@ var SNAP = __SNAPSHOT_JSON__;
     if (unitBasis === 'inv' && !UU.inv) unitBasis = 'sold';
     var U = UU[unitBasis];
     $('units-basis').innerHTML = '<button data-b="sold" aria-pressed="' + (unitBasis === 'sold') + '" title="Orders Approved, In Progress or Completed, dated by Approved On (or the order date when Striven has none)">Sold</button>' +
-      '<button data-b="inv" aria-pressed="' + (unitBasis === 'inv') + '"' + (UU.inv ? '' : ' disabled title="Needs the order’s Last Invoiced Date and Invoiced Total in the sales order lines report"') + '>Invoiced</button>';
+      '<button data-b="inv" aria-pressed="' + (unitBasis === 'inv') + '"' + (UU.inv ? '' : ' disabled title="Needs the order’s invoice date in the sales order lines report"') + '>Invoiced</button>';
+    $('units-bnote').textContent = UU.inv ? '' : 'Invoiced is off: the sales order lines report has the Invoiced Total but not the invoice date. Add “Sales Order: Last Invoiced Date” to it to count units by the month they were invoiced.';
     var Y = U.ytd, L = U.lyYtd, M = SNAP.months, last = U.months[U.months.length - 1], mo = M[M.length - 1];
     var say = (unitBasis === 'inv' ? 'Invoiced, ' : 'Sold, ') + U.year + ' so far: ' + num(Y.units) + ' units' + (L ? ', against ' + num(L.units) + ' for the same days last year (' + chgP(Y.units, L.units) + ')' : '') + '. ';
     if (L && U.split) {
@@ -3807,15 +3810,18 @@ var SNAP = __SNAPSHOT_JSON__;
     var used = UG.filter(function (g) { return U.months.some(function (x) { return x.cur && x.cur.g[g[0]]; }); });
     $('units-key').innerHTML = (unitMode === 'units' ? used.map(function (g) { return '<span><i style="background:' + g[2] + '"></i>' + g[1] + '</span>'; }).join('')
       : unitMode === 'asp' ? '<span><i style="background:var(--steel)"></i>Average price per unit</span><span><i style="background:#C9D3D2"></i>Average cost per unit</span>'
-      : '<span><i style="background:var(--steel)"></i>Product margin, after discounts</span>') + '<span><i class="tick" style="background:var(--brass)"></i>Same month last year</span>';
+      : '<span><i style="background:var(--steel)"></i>Product margin, after discounts</span>') + '<span><i style="background:var(--brass);opacity:.5"></i>Same month last year</span>';
 
     var box = $('units'), W = Math.max(300, Math.min(1700, box.clientWidth - (window.innerWidth < 860 ? 28 : 56))) || 760, narrow = W < 560;
     var val = function (x) { return !x ? null : unitMode === 'units' ? x.units : unitMode === 'asp' ? x.asp : x.gm; };
     var fv = function (v) { return v == null ? '–' : unitMode === 'units' ? num(v) : unitMode === 'asp' ? (narrow ? usd(v) : dol(v)) : v.toFixed(1) + '%'; };
     var vals = U.months.map(function (x) { return val(x.cur); }), lyv = U.months.map(function (x) { return val(x.ly); });
-    var n = vals.length, Lx = n - 1, H = narrow ? 230 : 270, ml = 8, mr = 8, mt = 26, mb = 34, pw = W - ml - mr, ph = H - mt - mb;
+    var n = vals.length, Lx = n - 1, H = narrow ? 244 : 286, ml = 8, mr = 8, mt = 26, mb = 48, pw = W - ml - mr, ph = H - mt - mb;
     var top = Math.max.apply(null, vals.concat(lyv).filter(function (x) { return x != null; }).concat([1])) * 1.14;
-    var slot = pw / n, bw = Math.min(56, slot * .62), X = function (i) { return ml + slot * (i + .5); }, Yp = function (v) { return mt + ph - ph * Math.max(0, v) / top; };
+    // Each month: a slim last-year bar, then this year's bar; every number sits on its own bar
+    var slot = pw / n, bw = Math.min(44, slot * .46), lw = Math.max(5, Math.round(bw * .5)), gp = 3;
+    var X = function (i) { return ml + slot * (i + .5) + (lw + gp) / 2; }, XL = function (i) { return X(i) - bw / 2 - gp - lw; };
+    var Yp = function (v) { return mt + ph - ph * Math.max(0, v) / top; };
     var out = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Units sold, month by month">';
     out += '<line x1="' + ml + '" x2="' + (ml + pw) + '" y1="' + Yp(0) + '" y2="' + Yp(0) + '" stroke="#C2CBCA"/>';
     U.months.forEach(function (x, i) {
@@ -3832,18 +3838,25 @@ var SNAP = __SNAPSHOT_JSON__;
           out += '<rect x="' + (X(i) - bw / 2) + '" y="' + Yp(v) + '" width="' + bw + '" height="' + Math.max(1.5, Yp(0) - Yp(v)) + '" rx="3" fill="' + (lastC ? 'var(--bar)' : 'var(--steel)') + '"/>';
           if (unitMode === 'asp' && c.ucost) out += '<rect x="' + (X(i) - bw / 2 + bw * .18) + '" y="' + Yp(c.ucost) + '" width="' + bw * .64 + '" height="' + Math.max(1, Yp(0) - Yp(c.ucost)) + '" fill="#C9D3D2" opacity=".9"/>';
         }
-        var ty = Math.min(Yp(v), lyv[i] != null ? Yp(lyv[i]) : Infinity) - 6;
+        var ty = Yp(v) - 6;
         if (lastC || !narrow || (Lx - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + ty + '" text-anchor="middle" font-size="' + (lastC ? 13 : narrow ? 10 : 11) + '" font-weight="' + (lastC ? 680 : 560) + '" fill="var(--ink' + (lastC ? '' : '-2') + ')">' + fv(v) + '</text>';
       }
-      if (lyv[i] != null) out += '<line x1="' + (X(i) - bw / 2 - 3) + '" x2="' + (X(i) + bw / 2 + 3) + '" y1="' + Yp(lyv[i]) + '" y2="' + Yp(lyv[i]) + '" stroke="var(--brass)" stroke-width="2.5"/>';
-      if (!narrow || (Lx - i) % 2 === 0) out += '<text x="' + X(i) + '" y="' + (H - mb + 18) + '" text-anchor="middle" font-size="11.5" fill="' + (lastC ? 'var(--ink)' : 'var(--ink-3)') + '"' + (lastC ? ' font-weight="650"' : '') + '>' + esc(M[i].short) + '</text>';
+      if (lyv[i] != null) out += '<rect x="' + XL(i) + '" y="' + Yp(lyv[i]) + '" width="' + lw + '" height="' + Math.max(1.5, Yp(0) - Yp(lyv[i])) + '" rx="2" fill="var(--brass)" opacity=".5"/>';
+      var cx = ml + slot * (i + .5);
+      if (!narrow || (Lx - i) % 2 === 0) {
+        out += '<text x="' + cx + '" y="' + (H - mb + 17) + '" text-anchor="middle" font-size="11.5" fill="' + (lastC ? 'var(--ink)' : 'var(--ink-3)') + '"' + (lastC ? ' font-weight="650"' : '') + '>' + esc(M[i].short) + '</text>';
+        if (v != null && lyv[i] != null) {
+          var d = unitMode === 'gm' ? v - lyv[i] : lyv[i] ? 100 * (v - lyv[i]) / Math.abs(lyv[i]) : null;
+          if (d != null) out += '<text x="' + cx + '" y="' + (H - mb + 32) + '" text-anchor="middle" font-size="11" font-weight="600" fill="' + (d > 0.05 ? 'var(--good)' : d < -0.05 ? 'var(--bad)' : 'var(--ink-3)') + '">' +
+            (d > 0.05 ? '+' : d < -0.05 ? '−' : '') + (unitMode === 'gm' ? Math.abs(d).toFixed(1) + ' pts' : Math.round(Math.abs(d)) + '%') + '</text>';
+        }
+      }
       var tip = M[i].label + ': ' + fv(v) + (lyv[i] != null ? ', last year ' + fv(lyv[i]) + (unitMode === 'gm' ? '' : ' (' + chgP(v, lyv[i]) + ')') : '');
       if (c && unitMode === 'units') tip += ' — ' + used.map(function (g) { return g[1] + ' ' + num(c.g[g[0]] || 0); }).join(', ');
       if (c && unitMode === 'asp') tip += '; cost per unit ' + dol(c.ucost);
       out += '<rect x="' + (X(i) - slot / 2) + '" y="' + mt + '" width="' + slot + '" height="' + ph + '" fill="transparent" data-tip="' + esc(tip) + '"/>';
     });
-    if (mo.partial) out += '<text x="' + (ml + pw) + '" y="' + (H - 3) + '" text-anchor="end" font-size="11" fill="var(--ink-3)">' + esc(mo.short) + ' is to date; its tick is the same days last year</text>';
-    box.innerHTML = out + '</svg>';
+    box.innerHTML = out + '</svg>' + '<p class="sub uchg">Under each month: the change on the same month last year' + (mo.partial ? ' (' + esc(mo.short) + ' is to date, against the same days last year)' : '') + '.</p>';
 
     var tile = function (l, a, b, f, note) {
       var dd = b == null || a == null ? null : a - b;
@@ -3853,10 +3866,16 @@ var SNAP = __SNAPSHOT_JSON__;
     var pctF = function (v) { return v == null ? '–' : v.toFixed(1) + '%'; }, numF = function (v) { return v == null ? '–' : num(v); }, usdF = dol;
     var tiles = '<div class="qtiles">' + tile('Units, ' + esc(U.year) + ' so far', Y.units, L && L.units, numF) + tile('Average price per unit', Y.asp, L && L.asp, usdF) +
       tile('Cost per unit, at today’s cost', Y.ucost, L && L.ucost, usdF) + tile('Product margin, at today’s cost', Y.gm, L && L.gm, pctF) + '</div>';
-    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
+    var invRow = (m.monthly || []).filter(function (r) { return r.key === 'invoiced'; })[0];
+    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th>' +
+      '<th class="r" title="Lines of the orders sold that month, before tax">Sales</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th>' +
+      (invRow ? '<th class="r" title="Striven Fully Invoiced SO Total of that month (all orders of this view, with tax)">Fully Invoiced SO Total</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th>' : '') +
+      '<th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
       U.months.slice().reverse().map(function (x, k) {
         var i = U.months.length - 1 - k, c = x.cur, l = x.ly;
         return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? num(c.units) : '–') + '</td><td class="r">' + (l ? num(l.units) : '–') + '</td><td class="r">' + (c && l ? chgC(c.units, l.units) : '–') +
+          '</td><td class="r">' + (c ? usd(c.rev) : '–') + '</td><td class="r hide-s">' + (l ? usd(l.rev) : '–') + '</td><td class="r hide-s">' + (c && l ? chgC(c.rev, l.rev) : '–') +
+          (invRow ? '</td><td class="r"><b>' + (invRow.series[i] != null ? usd(invRow.series[i]) : '–') + '</b></td><td class="r hide-s">' + (invRow.ly[i] != null ? usd(invRow.ly[i]) : '–') + '</td><td class="r hide-s">' + (invRow.series[i] != null && invRow.ly[i] != null ? chgC(invRow.series[i], invRow.ly[i]) : '–') : '') +
           '</td><td class="r hide-s">' + (c ? usdF(c.asp) : '–') + '</td><td class="r hide-s">' + (l ? usdF(l.asp) : '–') + '</td><td class="r hide-s">' + (c && l ? chgC(c.asp, l.asp) : '–') + '</td><td class="r">' + (c ? pctF(c.gm) : '–') + '</td><td class="r hide-s">' + (l ? pctF(l.gm) : '–') +
           '</td><td class="r hide-s">' + (c ? usd(-c.disc) : '–') + '</td></tr>';
       }).join('') + '</tbody></table></div>';
