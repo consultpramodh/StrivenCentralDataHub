@@ -137,7 +137,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.5 · 2026-12-15';
+const BWR_VERSION = '10.5.1 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -2804,10 +2804,19 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
   .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
   .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
   .seg button[disabled] { opacity: .45; cursor: not-allowed; }
-  .mgrid th, .mgrid td { white-space: nowrap; } .mgrid .gs { border-left: 1px solid var(--rule); padding-left: 14px; }
-  .mgrid tr.gh th { text-align: center; font-weight: 650; color: var(--ink); border-bottom: 0; padding-bottom: 2px; }
-  .mgrid tr.gh2 th { font-weight: 500; font-size: 11.5px; } .mgrid td.ly { color: var(--ink-3); } .mgrid .mo { min-width: 9ch; }
-  .mgrid tbody tr:first-child td { background: #fff; } .ubnote { margin: -2px 0 10px; font-size: 12px; } .ubnote:empty { display: none; } .uchg { margin: 2px 0 0; text-align: right; font-size: 11.5px; }
+  .mgrid table { width: 100%; border-collapse: collapse; }
+  .mgrid th, .mgrid td { white-space: nowrap; padding: 8px 14px; }
+  .mgrid .gt { background: rgba(255,255,255,.55); }
+  .mgrid tr.gh th { text-align: center; font-weight: 650; color: var(--ink); border-bottom: 0; padding: 10px 14px 0; }
+  .mgrid tr.gh th span { display: block; padding-bottom: 6px; border-bottom: 2px solid var(--iron); }
+  .mgrid tr.gh th.mo { text-align: left; vertical-align: bottom; border-bottom: 1px solid var(--rule); padding-bottom: 8px; }
+  .mgrid tr.gh2 th { font-weight: 500; font-size: 11.5px; color: var(--ink-3); padding-top: 6px; border-bottom: 1px solid var(--rule); vertical-align: bottom; }
+  .mgrid small { display: block; font-size: 11.5px; color: var(--ink-3); font-weight: 400; margin-top: 1px; }
+  .mgrid td.v b { font-weight: 600; } .mgrid td.ge, .mgrid th.ge { padding-right: 18px; }
+  .mgrid tbody td { border-bottom: 1px solid var(--rule); } .mgrid tr.now td.mo { font-weight: 650; }
+  @media (max-width: 1320px) { .mgrid .hide-m { display: none; } }
+  @media (max-width: 1440px) { .mgrid th, .mgrid td { padding: 8px 9px; } .mgrid td.ge, .mgrid th.ge { padding-right: 12px; } .mgrid tr.gh th { padding: 10px 9px 0; } }
+  @media (max-width: 700px) { .mgrid th, .mgrid td { padding: 7px 8px; } } .ubnote { margin: -2px 0 10px; font-size: 12px; } .ubnote:empty { display: none; } .uchg { margin: 2px 0 0; text-align: right; font-size: 11.5px; }
   .skuc { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
   .skuc input, .skuc select { font: inherit; font-size: 14px; padding: 7px 10px; border: 1px solid #C9D3D2; border-radius: 6px; background: #fff; color: var(--ink); }
   .skuc input { flex: 1 1 220px; min-width: 0; } .skut { margin: 4px 0 8px; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
@@ -3900,25 +3909,29 @@ var SNAP = __SNAPSHOT_JSON__;
       invRow && { h: 'Fully Invoiced SO Total', t: 'Striven Fully Invoiced SO Total of that month, with tax, all orders of this view', inv: true, fmt: usd, ly: invLy },
       { h: 'Price per unit', f: function (x) { return x && x.asp; }, fmt: usdF, ly: true, s: true },
       { h: 'Product margin', f: function (x) { return x && x.gm; }, fmt: pctF, ly: true, pts: true },
-      { h: 'Discounts', f: function (x) { return x && -x.disc; }, fmt: usd, ly: false, s: true }
+      { h: 'Discounts', f: function (x) { return x && -x.disc; }, fmt: usd, ly: false, s: true, cls: ' hide-m' }
     ].filter(Boolean);
-    var hs = function (g) { return g.s ? ' hide-s' : ''; };
+    G.forEach(function (g, gi) { g.tint = gi % 2 ? ' gt' : ''; });
+    var hs = function (g) { return (g.s ? ' hide-s' : '') + (g.cls || '') + g.tint; };
     var head1 = '<tr class="gh"><th rowspan="2" class="mo">Month</th>' + G.map(function (g) {
-      return '<th class="gs' + hs(g) + '" colspan="' + (g.ly ? 3 : 1) + '"' + (g.t ? ' title="' + esc(g.t) + '"' : '') + '>' + g.h + '</th>';
+      return '<th class="gs' + hs(g) + '" colspan="' + (g.ly ? 2 : 1) + '"' + (g.t ? ' title="' + esc(g.t) + '"' : '') + '><span>' + g.h + '</span></th>';
     }).join('') + '</tr>';
     var head2 = '<tr class="gh2">' + G.map(function (g) {
-      return '<th class="r gs' + hs(g) + '">' + (g.ly || g.inv ? 'This year' : '') + '</th>' + (g.ly ? '<th class="r hide-s' + hs(g) + '">Last year</th><th class="r' + hs(g) + '">Change</th>' : '');
+      return '<th class="r gs' + hs(g) + '">' + (g.ly ? 'This year<small>last year</small>' : g.inv ? 'This year' : '') + '</th>' + (g.ly ? '<th class="r ge' + hs(g) + '">Change</th>' : '');
     }).join('') + '</tr>';
     var cell = function (g, i, c, l) {
       var a = g.inv ? invRow.series[i] : g.f(c), b = g.inv ? invRow.ly[i] : g.f(l);
       var ch = a == null || b == null ? '–' : g.pts ? '<span class="' + (a - b > 0.05 ? 'cu' : a - b < -0.05 ? 'cd' : '') + '">' + (a - b > 0.05 ? '+' : a - b < -0.05 ? '−' : '') + Math.abs(a - b).toFixed(1) + ' pts</span>' : chgC(a, b);
-      return '<td class="r gs' + hs(g) + '">' + (g.inv ? '<b>' : '') + (a == null ? '–' : g.fmt(a)) + (g.inv ? '</b>' : '') + '</td>' +
-        (g.ly ? '<td class="r ly hide-s' + hs(g) + '">' + (b == null ? '–' : g.fmt(b)) + '</td><td class="r' + hs(g) + '">' + ch + '</td>' : '');
+      return '<td class="r gs v' + hs(g) + '"><b>' + (a == null ? '–' : g.fmt(a)) + '</b>' + (g.ly ? '<small>' + (b == null ? '–' : g.fmt(b)) + '</small>' : '') + '</td>' +
+        (g.ly ? '<td class="r ge' + hs(g) + '">' + ch + '</td>' : '');
     };
-    var moT = '<div class="tw mtable mgrid"><table><thead>' + head1 + head2 + '</thead><tbody>' +
+    var cols = '<colgroup><col class="cm">' + G.map(function (g) {
+      return '<col class="c' + hs(g) + '">' + (g.ly ? '<col class="c' + hs(g) + '">' : '');
+    }).join('') + '</colgroup>';
+    var moT = '<div class="tw mtable mgrid"><table>' + cols + '<thead>' + head1 + head2 + '</thead><tbody>' +
       U.months.slice().reverse().map(function (x, k) {
         var i = U.months.length - 1 - k;
-        return '<tr><td class="mo">' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td>' + G.map(function (g) { return cell(g, i, x.cur, x.ly); }).join('') + '</tr>';
+        return '<tr' + (k === 0 ? ' class="now"' : '') + '><td class="mo">' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td>' + G.map(function (g) { return cell(g, i, x.cur, x.ly); }).join('') + '</tr>';
       }).join('') + '</tbody></table></div>' +
       (invRow && !invLy ? '<p class="sub">Last year’s Fully Invoiced SO Total is not shown: the Hub has invoice dates for ' + (lyN ? 'only ' + lyN + ' of the months a year back' : 'none of the months a year back') + '. It fills in as the history loads.</p>' : '');
     if (DT['units-sku'] === undefined) DT['units-sku'] = true; // the SKU table is the main view: open unless closed by hand
