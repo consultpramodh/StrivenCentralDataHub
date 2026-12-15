@@ -117,6 +117,11 @@
  * Fix: the "no target yet" note showed this year instead of last year (regex escaping in the page).
  * bwrBackfillHistory() loads older sales orders once from a 25-month copy of the SO report, so every month in the
  * 13-month trend has the same month last year.
+ * Version 10.2 — "Units sold" lists every SKU (Item Number) instead of categories: units, price per unit and their %
+ * change on the same days last year, with search, a group filter and sorts. Sold / Invoiced switch (Invoiced needs the
+ * order's Last Invoiced Date and Invoiced Total in the lines report). Cost is labelled as today's cost (Striven keeps
+ * one cost per item). Service views say In Progress where showrooms say Approved; Quotes and Units are not shown for
+ * Service (Service Work Orders are not quoted and are not in the lines report).
  *
  * Project settings: time zone must be America/Toronto (Striven returns company-time dates).
  */
@@ -126,7 +131,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.1 · 2026-12-15';
+const BWR_VERSION = '10.2 · 2026-12-15';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -144,7 +149,8 @@ const BWR = {
   NORMAL_MIN_PERIODS: 4,           // ...shown once there are at least 4 of them
   MAX_ITEMS_PAGE: 200,             // orders listed under "Orders to chase" on the page (it shows 15, then "Show all")
   MAX_ITEMS_EMAIL: 5,              // ...and in the email
-  MAX_BREAKDOWN: 12,               // stores / reps in the bar chart
+  MAX_BREAKDOWN: 12,
+  MAX_SKUS: 250,                   // accessory SKUs per view in "Units sold" (every appliance SKU is always kept)               // stores / reps in the bar chart
   STATUS: { INCOMPLETE: 18, QUOTED: 19, PENDING: 20, DECLINED: 21, APPROVED: 22, CANCELED: 23, LOST: 24, IN_PROGRESS: 25, COMPLETED: 27 },
   TASK: { OPEN: 48, DONE: 50, CANCELED: 51, ON_HOLD: 68 },
   INVOICE_STATUS: { NO: 167, PARTIAL: 168, FULL: 169 },
@@ -197,7 +203,7 @@ const BWR_ORDER_COLS = ['SOId', 'Number', 'Name', 'Type', 'Store', 'Rep', 'Custo
   'ApprovedSource', 'InvoiceCheckedAt', 'DetailFails', 'DetailError', 'Balance', 'PaidDate', 'PaidSource'];
 const BWR_TX_COLS = ['Type', 'Number', 'Date', 'Amount', 'CreatedBy'];
 // Sold sales order lines added up per day, SO Type, Sales Rep and item (Approved On, else the order date)
-const BWR_ITEM_COLS = ['Day', 'SOType', 'Rep', 'Group', 'Category', 'ItemNumber', 'ItemName', 'Qty', 'Revenue', 'Cost', 'Lines'];
+const BWR_ITEM_COLS = ['Day', 'SOType', 'Rep', 'Group', 'Category', 'ItemNumber', 'ItemName', 'Qty', 'Revenue', 'Cost', 'Lines', 'InvDay'];
 const BWR_TASK_COLS = ['TaskId', 'SOId', 'TaskType', 'StatusId', 'Status', 'StartDate', 'DoneDate', 'InstallResult', 'DetailSyncedAt', 'NeedsDetail',
   'DoneDateSource', 'DetailFails', 'DetailError'];
 
@@ -749,11 +755,15 @@ function bwrBuildSnapshot_(inputs, periodEnd, opts) {
     if (svcStores.indexOf(String(st).toLowerCase()) >= 0) st = BWR.SERVICE_TEAM_SALES;
     return Object.assign({ Store: st }, t);
   });
+  ctx.itemsInvoiced = ctx.items.some(t => t.InvDay);
+  // Item names and categories, once for every view
+  const itemInfo = {};
+  ctx.items.forEach(t => { if (!itemInfo[t.ItemNumber]) itemInfo[t.ItemNumber] = [t.ItemName, t.Category, t.Group]; });
   const views = bwrViews_(all);
   const models = {};
   views.forEach(v => { if (!opts.only || opts.only === v.name) models[v.name] = bwrBuildView_(v, ctx); });
   return { views: views.map(v => v.name), models: models, cur: ctx.cur, prev: ctx.prev, asOf: asOf, periods: periods,
-    months: ctx.months, collections: opts.only ? null : bwrCollections_(inputs.tx || [], all, ctx, inputs.opts.repStores || {}), open: opts.only ? [] : bwrOpenOrders_(all, asOf),
+    months: ctx.months, items: itemInfo, collections: opts.only ? null : bwrCollections_(inputs.tx || [], all, ctx, inputs.opts.repStores || {}), open: opts.only ? [] : bwrOpenOrders_(all, asOf),
     // Orders approved in these two weeks (1) or the two before (0), for the lists behind "by store" and "What changed".
     appr: opts.only ? [] : all.filter(o => bwrIn_(o.ApprovedDate, ctx.cur) || bwrIn_(o.ApprovedDate, ctx.prev)).map(o =>
       [o.SOId, o.Number, o.Customer || '(no name)', o.CustomerId || '', o.Store, o.Segment, o.Type, o.Rep, Math.round(o.Total), o.ApprovedDate, bwrIn_(o.ApprovedDate, ctx.cur) ? 1 : 0, o.Unit]) };
@@ -972,10 +982,15 @@ function bwrBuildView_(v, ctx) {
   }).filter(x => x.total > 0).sort((x, y) => (y.total - x.total) || x.type.localeCompare(y.type));
 
   // ---- Customers and options: who was quoted these two weeks, and how many options each job got
-  const quoteMix = quoted ? bwrQuoteMix_(v.quoteRows, cur, prev) : null;
+  // Quotes and units sold are showroom ideas: Service runs on Service Work Orders (no quotes, no Approved step; they
+  // go straight to In Progress) and those are not in the sales order lines report, so neither section is shown for
+  // the Service view or for the few Sales-type orders the Service team writes
+  const showroomOnly = quoted && v.name !== BWR.SERVICE_TEAM_SALES;
+  const quoteMix = showroomOnly ? bwrQuoteMix_(v.quoteRows, cur, prev) : null;
   // Units sold (sales views only: Service Work Orders and online orders are not in the line report)
-  const unitSales = quoted && ctx.items && ctx.items.length
-    ? bwrUnits_(v.kind === 'whole' || v.wide ? ctx.items : ctx.items.filter(t => t.Store === v.name), ctx) : null;
+  const itemsV = showroomOnly && ctx.items && ctx.items.length ? (v.kind === 'whole' || v.wide ? ctx.items : ctx.items.filter(t => t.Store === v.name)) : [];
+  // Invoiced units only when the line report carries invoice dates for (nearly) every Completed order
+  const unitSales = itemsV.length ? { sold: bwrUnits_(itemsV, ctx, 'sold'), inv: ctx.itemsInvoiced ? bwrUnits_(itemsV, ctx, 'inv') : null } : null;
 
   // ---- Was it slow? (quotes, or orders for Service and Online, against their normal range)
   const qs = st.map(s => quoted ? s.q.created.jobs : s.q.created.n), qNr = bwrNormal_(qs, L, 'n'), qDir = bwrVsNormal_(qs[L], qNr);
@@ -1357,7 +1372,7 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
     periods: s.periods.map(bwrRangeText_), targets: BWR.TARGETS, views: s.views, models: s.models,
     months: s.months.map(m => ({ label: m.label, short: m.short, partial: m.partial, has: m.has, ly: !!m.ly,
       lyLabel: m.ly ? bwrRangeText_(m.ly) : '' })),
-    ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND, collections: s.collections || null,
+    ageBands: BWR.AGE_BANDS, open: s.open, appr: s.appr || [], targetBand: BWR.TARGET_BAND, collections: s.collections || null, items: bwrUsedItems_(s),
     links: { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') },
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
@@ -1668,6 +1683,10 @@ const BWR_R = {
     Qty: ['Quantity', 'Qty'],
     Cost: ['ItemCost', 'Item Cost', 'Cost'],
     Price: ['ItemPrice', 'Item Price', 'Price'],
+    // Optional, for "Invoiced" units: the order's last invoiced date and invoiced total (fully invoiced = total reached)
+    InvoicedOn: ['SalesOrderLastInvoicedDate', 'Sales Order: Last Invoiced Date', 'Last Invoiced Date'],
+    InvoicedTotal: ['SalesOrderInvoicedTotal', 'Sales Order: Invoiced Total', 'Invoiced Total'],
+    Total: ['SalesOrderTotal', 'Sales Order: Total', 'SO Total'],
   },
   TX: {
     Type: ['Type', 'Transaction Type', 'TransactionType'],
@@ -1914,11 +1933,12 @@ function bwrSyncItems() {
     bwrEachReportPage_(api, BWR_R.PROPS.items, rows => rows.forEach(r => { seen.lines++; if (bwrItemAggAdd_(agg, r)) seen.sold++; }));
     if (!seen.sold) throw new Error('The sales order lines report had no sold lines (' + seen.lines + ' lines). Nothing was saved.');
     const out = Object.keys(agg).map(k => agg[k]).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
-      .map(r => r.slice(0, 7).concat([Math.round(r[7] * 100) / 100, Math.round(r[8] * 100) / 100, Math.round(r[9] * 100) / 100, r[10]]));
+      .map(r => r.slice(0, 7).concat([Math.round(r[7] * 100) / 100, Math.round(r[8] * 100) / 100, Math.round(r[9] * 100) / 100, r[10], r[11]]));
     const ss = SpreadsheetApp.openById(BWR.SHEET_ID), sh = bwrEnsureSheet_(ss, BWR.SHEETS.items, BWR_ITEM_COLS);
     sh.getRange(1, 1, 1, BWR_ITEM_COLS.length).setValues([BWR_ITEM_COLS]);
     if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, BWR_ITEM_COLS.length).clearContent();
     sh.getRange(2, 1, out.length, 7).setNumberFormat('@');
+    sh.getRange(2, 12, out.length, 1).setNumberFormat('@');
     sh.getRange(2, 1, out.length, BWR_ITEM_COLS.length).setValues(out);
     n = out.length;
     if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'bwrSyncItems')) {
@@ -1979,10 +1999,24 @@ function bwrItemAggAdd_(agg, row) {
   const q = bwrRMoney_(bwrRGet_(idx, F.Qty)), price = bwrRMoney_(bwrRGet_(idx, F.Price)), cost = bwrRMoney_(bwrRGet_(idx, F.Cost));
   const item = text('ItemNumber') || name.slice(0, 40);
   name = name.replace(/â€[\u0080-\u00ff\ufffd]?/g, '"').replace(/\ufffd/g, '');
-  const k = [day, text('Type'), text('Rep'), cat, item].join('|');
-  const a = agg[k] || (agg[k] = [day, text('Type'), text('Rep'), group, cat, item, name.slice(0, 90), 0, 0, 0, 0]);
+  // Fully invoiced: the invoiced total has reached the order total (or, without those columns, Completed with a date)
+  const invOn = bwrDay_(text('InvoicedOn')), invT = bwrRGet_(idx, F.InvoicedTotal), tot = bwrRGet_(idx, F.Total);
+  const full = invT !== undefined && tot !== undefined ? bwrRMoney_(invT) >= bwrRMoney_(tot) - 0.01 && bwrRMoney_(tot) > 0 : /completed/i.test(text('Status'));
+  const invDay = invOn && full ? invOn : '';
+  const k = [day, text('Type'), text('Rep'), cat, item, invDay].join('|');
+  const a = agg[k] || (agg[k] = [day, text('Type'), text('Rep'), group, cat, item, name.slice(0, 90), 0, 0, 0, 0, invDay]);
   a[7] += q; a[8] += q * price; a[9] += q * cost; a[10]++;
   return true;
+}
+
+/** Names and categories of the SKUs some view lists: {ItemNumber: [name, category, group]}. */
+function bwrUsedItems_(s) {
+  const out = {}, info = s.items || {};
+  Object.keys(s.models || {}).forEach(k => {
+    const u = s.models[k].units;
+    if (u) ['sold', 'inv'].forEach(b => { if (u[b]) u[b].skus.forEach(x => { if (info[x[0]]) out[x[0]] = info[x[0]]; }); });
+  });
+  return out;
 }
 
 /** BWR_ITEM_SALES as [{Day, SOType, Rep, Group, Category, ItemNumber, ItemName, Qty, Revenue, Cost, Lines}]. */
@@ -1992,7 +2026,7 @@ function bwrReadItems_(ss) {
   return sh.getRange(2, 1, sh.getLastRow() - 1, BWR_ITEM_COLS.length).getValues().map(r => ({
     Day: bwrIsDate_(r[0]) ? bwrDay_(r[0]) : String(r[0]).slice(0, 10), SOType: String(r[1]), Rep: String(r[2]), Group: String(r[3]),
     Category: String(r[4]), ItemNumber: String(r[5]), ItemName: String(r[6]), Qty: Number(r[7]) || 0, Revenue: Number(r[8]) || 0,
-    Cost: Number(r[9]) || 0, Lines: Number(r[10]) || 0 }));
+    Cost: Number(r[9]) || 0, Lines: Number(r[10]) || 0, InvDay: bwrIsDate_(r[11]) ? bwrDay_(r[11]) : String(r[11] || '').slice(0, 10) }));
 }
 
 /**
@@ -2002,9 +2036,11 @@ function bwrReadItems_(ss) {
  * ytd / lyYtd: this year so far against the same days last year, split into volume and price for appliances.
  * cats: every appliance category, ytd against last year. top: the items sold most this year.
  */
-function bwrUnits_(items, ctx) {
-  if (!items || !items.length) return null;
-  const from = items.reduce((m, t) => t.Day < m ? t.Day : m, items[0].Day);
+function bwrUnits_(all, ctx, basis) {
+  // basis 'sold': dated by Approved On; 'inv': by the day the order was Fully Invoiced (only invoiced lines)
+  const items = basis === 'inv' ? all.filter(t => t.InvDay).map(t => Object.assign({}, t, { Day: t.InvDay })) : all;
+  if (!items.length) return null;
+  const from = all.reduce((m, t) => t.Day < m ? t.Day : m, all[0].Day);
   const UNIT = { gas: 1, wood: 1, electric: 1, bbq: 1 };
   const sum = (r, list) => {
     const o = { units: 0, uRev: 0, uCost: 0, rev: 0, cost: 0, g: { gas: 0, wood: 0, electric: 0, bbq: 0 }, acc: 0, accCost: 0, svc: 0, disc: 0 };
@@ -2046,20 +2082,24 @@ function bwrUnits_(items, ctx) {
     });
     return m;
   };
-  const cNow = by(ytdR, t => t.Category), cLy = lyYtd ? by(lyR, t => t.Category) : {};
-  const cats = Object.keys(Object.assign({}, cNow, cLy)).map(k => {
-    const a = cNow[k] || { q: 0, rev: 0, cost: 0 }, b = cLy[k] || { q: 0, rev: 0, cost: 0 }, g = (cNow[k] || cLy[k]).group;
-    return { name: k, group: g, units: Math.round(a.q), lyUnits: lyYtd ? Math.round(b.q) : null, asp: a.q ? Math.round(a.rev / a.q) : null,
-      lyAsp: b.q ? Math.round(b.rev / b.q) : null, ucost: a.q ? Math.round(a.cost / a.q) : null, lyUcost: b.q ? Math.round(b.cost / b.q) : null,
-      gm: a.rev > 0 ? Math.round(1000 * (a.rev - a.cost) / a.rev) / 10 : null, lyGm: b.rev > 0 ? Math.round(1000 * (b.rev - b.cost) / b.rev) / 10 : null };
-  }).filter(c => c.units || c.lyUnits).sort((x, y) => y.units - x.units);
-  const iNow = by(ytdR, t => t.ItemNumber), iLy = lyYtd ? by(lyR, t => t.ItemNumber) : {};
-  const top = Object.keys(iNow).map(k => ({ item: k, name: iNow[k].name, cat: iNow[k].cat, units: Math.round(iNow[k].q),
-    lyUnits: lyYtd ? Math.round((iLy[k] || { q: 0 }).q) : null, asp: iNow[k].q ? Math.round(iNow[k].rev / iNow[k].q) : null,
-    gm: iNow[k].rev > 0 ? Math.round(1000 * (iNow[k].rev - iNow[k].cost) / iNow[k].rev) / 10 : null }))
-    .filter(x => x.units > 0).sort((a, b) => b.units - a.units || b.asp - a.asp).slice(0, 25);
+  // Every SKU (Item Number) of appliances and accessories, this year so far against the same days last year:
+  // [item, units, lyUnits, sales, lySales, cost, lyCost] (names and categories go once, in SNAP.items)
+  const SKU = { gas: 1, wood: 1, electric: 1, bbq: 1, accessories: 1 }, sk = {};
+  const addSku = (r, at) => items.forEach(t => {
+    if (t.Day < r.from || t.Day > r.to || !SKU[t.Group]) return;
+    const x = sk[t.ItemNumber] || (sk[t.ItemNumber] = [t.ItemNumber, 0, 0, 0, 0, 0, 0]);
+    x[1 + at] += t.Qty; x[3 + at] += t.Revenue; x[5 + at] += t.Cost;
+  });
+  addSku(ytdR, 0);
+  if (lyYtd) addSku(lyR, 1);
+  // Every appliance SKU is kept (so the table adds up to the units above); accessories keep their busiest MAX_SKUS
+  const grpOf = {}; items.forEach(t => { grpOf[t.ItemNumber] = t.Group; });
+  let accN = 0;
+  const skus = Object.keys(sk).map(k => sk[k].map((v, i) => i ? Math.round(v) : v))
+    .filter(x => x[1] > 0 || x[2] > 0).sort((a, b) => Math.max(b[1], b[2]) - Math.max(a[1], a[2]) || b[3] - a[3])
+    .filter(x => grpOf[x[0]] !== 'accessories' || ++accN <= BWR.MAX_SKUS);
   const lyOf = r => ({ from: bwrAddDays_(r.from, -364), to: bwrAddDays_(r.to, -364) });
-  return { from: from, year: y0.slice(0, 4), months: months, ytd: ytd, lyYtd: lyYtd, split: split, cats: cats, top: top,
+  return { from: from, year: y0.slice(0, 4), months: months, ytd: ytd, lyYtd: lyYtd, split: split, skus: skus,
     cur: fmt(sum(ctx.cur)), prev: fmt(sum(ctx.prev)), ly: covers(lyOf(ctx.cur)) ? fmt(sum(lyOf(ctx.cur))) : null };
 }
 
@@ -2683,7 +2723,14 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 
   #collect-more .qtiles, #units-more .qtiles { margin-top: 14px; } #units-more details.dt { margin-top: 12px; }
   #units-more td .sub { font-size: 11.5px; color: var(--ink-3); }
-  #units-more td.inm { max-width: 46ch; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
+  #units-more td.inm { max-width: 46ch; } #units-more td.sku { font-feature-settings: var(--mono-num); white-space: nowrap; font-size: 12.5px; color: var(--ink-2); }
+  #units-more td.inm .sub { display: block; }
+  .cu { color: var(--good); font-weight: 600; } .cd { color: var(--bad); font-weight: 600; }
+  .ubar { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; } .ubar .seg { margin: 0 0 10px; }
+  .seg button[disabled] { opacity: .45; cursor: not-allowed; }
+  .skuc { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 6px; }
+  .skuc input, .skuc select { font: inherit; font-size: 14px; padding: 7px 10px; border: 1px solid #C9D3D2; border-radius: 6px; background: #fff; color: var(--ink); }
+  .skuc input { flex: 1 1 220px; min-width: 0; } .skut { margin: 4px 0 8px; } #units-more td.r, #units-more th.r { padding-left: 14px; white-space: nowrap; } #collect-more .pl { padding-left: 28px; } #collect-more details.dt { margin-top: 12px; }
   /* customers quoted and their options */
   .qtiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
   .qt { background: #fff; border-radius: 8px; padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -2912,7 +2959,8 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <p class="say" id="units-say"></p>
       <details class="hw"><summary>How this is worked out</summary><p class="how" id="units-how"></p></details>
       <div class="key" id="units-key"></div></div>
-    <div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div><div class="plot tc" id="units"></div><div id="units-more"></div></div>
+    <div><div class="ubar"><div class="seg" id="units-basis" role="group" aria-label="Count"></div><div class="seg" id="units-mode" role="group" aria-label="Measure"></div></div>
+      <div class="plot tc" id="units"></div><div id="units-more"></div></div>
   </section>
   <section class="sec" id="s-types">
     <div class="rail"><h2>Sales orders created, by SO Type</h2>
@@ -2967,7 +3015,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
       <details class="hw"><summary>How this is worked out</summary><p class="how" id="chase-how">The chart shows how long each kind has been waiting. Tap a row or a button to list one kind; the table is biggest SO Total first.</p></details></div>
     <div id="chase"></div>
   </section>
-  <footer>
+  <footer data-nosvc>
     <details>
       <summary>How these numbers are worked out</summary>
       <ul>
@@ -3667,15 +3715,19 @@ var SNAP = __SNAPSHOT_JSON__;
 
   // ---- Units sold: appliances in units, so growth is not just prices going up
   var UG = [['gas', 'Gas fireplaces, inserts & stoves', '#C4693E'], ['electric', 'Electric', '#5F86AA'], ['wood', 'Wood', '#7A5230'], ['bbq', 'BBQs & outdoor', '#2E3E47']];
-  var unitMode = 'units';
+  var unitMode = 'units', unitBasis = 'sold', skuState = { q: '', g: 'units', sort: 'units', all: false };
   function dol(v) { return v == null ? '–' : (v < 0 ? '−$' : '$') + num(Math.abs(v)); }
   function chgP(a, b) { if (a == null || !b) return '–'; return pctTxt(a, b); }
   function units(m) {
-    var U = m.units, sec = $('s-units');
-    if (!U) { sec.style.display = 'none'; return; }
+    var UU = m.units, sec = $('s-units');
+    if (!UU || !UU.sold) { sec.style.display = 'none'; return; }
     sec.style.display = '';
+    if (unitBasis === 'inv' && !UU.inv) unitBasis = 'sold';
+    var U = UU[unitBasis];
+    $('units-basis').innerHTML = '<button data-b="sold" aria-pressed="' + (unitBasis === 'sold') + '" title="Orders Approved, In Progress or Completed, dated by Approved On (or the order date when Striven has none)">Sold</button>' +
+      '<button data-b="inv" aria-pressed="' + (unitBasis === 'inv') + '"' + (UU.inv ? '' : ' disabled title="Needs the order’s Last Invoiced Date and Invoiced Total in the sales order lines report"') + '>Invoiced</button>';
     var Y = U.ytd, L = U.lyYtd, M = SNAP.months, last = U.months[U.months.length - 1], mo = M[M.length - 1];
-    var say = U.year + ' so far: ' + num(Y.units) + ' units' + (L ? ', against ' + num(L.units) + ' for the same days last year (' + chgP(Y.units, L.units) + ')' : '') + '. ';
+    var say = (unitBasis === 'inv' ? 'Invoiced, ' : 'Sold, ') + U.year + ' so far: ' + num(Y.units) + ' units' + (L ? ', against ' + num(L.units) + ' for the same days last year (' + chgP(Y.units, L.units) + ')' : '') + '. ';
     if (L && U.split) {
       var d = Y.uRev - L.uRev;
       say += 'Appliance sales ' + (d >= 0 ? 'rose ' : 'fell ') + chgP(Y.uRev, L.uRev).replace(/^[+−]/, '') + ' (' + (d >= 0 ? '+' : '−') + usd(Math.abs(d)) + '): ' +
@@ -3685,9 +3737,10 @@ var SNAP = __SNAPSHOT_JSON__;
       if (Y.gm != null && L.gm != null) say += 'Product margin ' + Y.gm.toFixed(1) + '%, against ' + L.gm.toFixed(1) + '%.';
     }
     $('units-say').textContent = say;
-    $('units-how').textContent = 'From Striven’s sales order lines report (copied to the Hub tab BWR_ITEM_SALES each night), for sales orders that are Approved, In Progress or Completed, dated by Approved On. ' +
+    $('units-how').textContent = 'From Striven’s sales order lines report (copied to the Hub tab BWR_ITEM_SALES each night). Sold = sales orders that are Approved, In Progress or Completed, dated by Approved On, or by the order date when Striven has no Approved On (an order approved today counts today, before it is delivered or invoiced). Service Work Orders are not in this report, so units are showroom sales only. ' +
+      'Invoiced = only orders that are Fully Invoiced, dated by their last invoice' + (UU.inv ? '' : ' (not available yet: the report needs the order’s Last Invoiced Date and Invoiced Total)') + '. ' +
       'Units = gas, wood and electric fireplaces, inserts and stoves, and BBQs (outdoor fire pits, patio tables and BBQ cabinets are in their categories). Accessories, venting, parts, install, delivery and discounts count in dollars only. ' +
-      'Prices are before tax and before order discounts. Product margin = (appliance and accessory sales − discounts − their cost) ÷ (those sales − discounts); install and labour lines are left out because Striven records no cost for them. Price and mix = the change in average price per unit, which includes selling more expensive models. ' +
+      'Prices are before tax and before order discounts. Product margin = (appliance and accessory sales − discounts − their cost) ÷ (those sales − discounts); install and labour lines are left out because Striven records no cost for them. Costs are today’s item costs: Striven keeps one cost per item and shows it on past orders too, so last year’s cost and margin are worked out at today’s cost (the cost change only shows the mix of models sold). Price and mix = the change in average price per unit, which includes selling more expensive models. ' +
       'Stores go by the Sales Rep’s store. Service Work Orders and online orders are not in this report. Data from ' + esc(U.from) + '.';
     var MODES = [['units', 'Units'], ['asp', 'Price per unit'], ['gm', 'Product margin']];
     $('units-mode').innerHTML = MODES.map(function (x) { return '<button data-m="' + x[0] + '" aria-pressed="' + (unitMode === x[0]) + '">' + x[1] + '</button>'; }).join('');
@@ -3739,31 +3792,73 @@ var SNAP = __SNAPSHOT_JSON__;
     };
     var pctF = function (v) { return v == null ? '–' : v.toFixed(1) + '%'; }, numF = function (v) { return v == null ? '–' : num(v); }, usdF = dol;
     var tiles = '<div class="qtiles">' + tile('Units, ' + esc(U.year) + ' so far', Y.units, L && L.units, numF) + tile('Average price per unit', Y.asp, L && L.asp, usdF) +
-      tile('Average cost per unit', Y.ucost, L && L.ucost, usdF) + tile('Product margin', Y.gm, L && L.gm, pctF) + '</div>';
-    var catT = '<div class="tw mtable"><table><thead><tr><th>Category</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Cost per unit</th><th class="r hide-s">Last year</th><th class="r">Margin</th><th class="r hide-s">Last year</th></tr></thead><tbody>' +
-      U.cats.map(function (c) {
-        return '<tr><td>' + esc(c.name) + '</td><td class="r">' + num(c.units) + '</td><td class="r">' + numF(c.lyUnits) + '</td><td class="r">' + chgP(c.units, c.lyUnits) + '</td><td class="r">' + usdF(c.asp) +
-          '</td><td class="r hide-s">' + usdF(c.lyAsp) + '</td><td class="r hide-s">' + usdF(c.ucost) + '</td><td class="r hide-s">' + usdF(c.lyUcost) + '</td><td class="r">' + pctF(c.gm) + '</td><td class="r hide-s">' + pctF(c.lyGm) + '</td></tr>';
-      }).join('') + '</tbody></table></div><p class="sub">' + esc(U.year) + ' so far against the same days last year. Margin here is before order discounts.</p>';
-    var topT = '<div class="tw mtable"><table><thead><tr><th>Item</th><th class="hide-s">Category</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Price per unit</th><th class="r hide-s">Margin</th></tr></thead><tbody>' +
-      U.top.map(function (t) {
-        return '<tr><td class="inm" title="' + esc(t.name) + '"><span class="nm2">' + esc(t.name) + '</span><span class="sub"> ' + esc(t.item) + '</span></td><td class="hide-s">' + esc(t.cat) + '</td><td class="r">' + num(t.units) + '</td><td class="r">' + numF(t.lyUnits) +
-          '</td><td class="r">' + usdF(t.asp) + '</td><td class="r hide-s">' + pctF(t.gm) + '</td></tr>';
-      }).join('') + '</tbody></table></div>';
-    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
+      tile('Cost per unit, at today’s cost', Y.ucost, L && L.ucost, usdF) + tile('Product margin, at today’s cost', Y.gm, L && L.gm, pctF) + '</div>';
+    var moT = '<div class="tw mtable"><table><thead><tr><th>Month</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r hide-s">Price per unit</th><th class="r hide-s">Last year</th><th class="r hide-s">Change</th><th class="r">Margin</th><th class="r hide-s">Last year</th><th class="r hide-s">Discounts</th></tr></thead><tbody>' +
       U.months.slice().reverse().map(function (x, k) {
         var i = U.months.length - 1 - k, c = x.cur, l = x.ly;
-        return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? num(c.units) : '–') + '</td><td class="r">' + (l ? num(l.units) : '–') + '</td><td class="r">' + (c && l ? chgP(c.units, l.units) : '–') +
-          '</td><td class="r hide-s">' + (c ? usdF(c.asp) : '–') + '</td><td class="r hide-s">' + (l ? usdF(l.asp) : '–') + '</td><td class="r">' + (c ? pctF(c.gm) : '–') + '</td><td class="r hide-s">' + (l ? pctF(l.gm) : '–') +
+        return '<tr><td>' + esc(window.innerWidth < 560 ? M[i].short : M[i].label) + '</td><td class="r">' + (c ? num(c.units) : '–') + '</td><td class="r">' + (l ? num(l.units) : '–') + '</td><td class="r">' + (c && l ? chgC(c.units, l.units) : '–') +
+          '</td><td class="r hide-s">' + (c ? usdF(c.asp) : '–') + '</td><td class="r hide-s">' + (l ? usdF(l.asp) : '–') + '</td><td class="r hide-s">' + (c && l ? chgC(c.asp, l.asp) : '–') + '</td><td class="r">' + (c ? pctF(c.gm) : '–') + '</td><td class="r hide-s">' + (l ? pctF(l.gm) : '–') +
           '</td><td class="r hide-s">' + (c ? usd(-c.disc) : '–') + '</td></tr>';
       }).join('') + '</tbody></table></div>';
-    $('units-more').innerHTML = tiles + fold('units-cats', 'By category, this year against last year', catT) + fold('units-top', 'Top 25 items this year', topT) + fold('units-months', 'Month by month, with last year', moT);
+    if (DT['units-sku'] === undefined) DT['units-sku'] = true; // the SKU table is the main view: open unless closed by hand
+    $('units-more').innerHTML = tiles + fold('units-sku', 'By SKU (Item Number), ' + U.year + ' so far against last year', '<div id="sku-box"></div>') + fold('units-months', 'Month by month, with last year', moT);
+    skuTable(U);
   }
   document.addEventListener('click', function (e) {
-    var b = e.target.closest && e.target.closest('#units-mode button');
-    if (!b) return;
-    unitMode = b.getAttribute('data-m'); units(trendModel);
+    var b = e.target.closest && e.target.closest('#units-mode button, #units-basis button');
+    if (b && !b.disabled) {
+      if (b.hasAttribute('data-m')) unitMode = b.getAttribute('data-m'); else unitBasis = b.getAttribute('data-b');
+      units(trendModel); return;
+    }
+    if (e.target.id === 'sku-more') { skuState.all = true; skuTable(trendModel.units[unitBasis]); }
   });
+  // A % change, coloured: green up, red down
+  function chgC(a, b) {
+    if (a == null || b == null) return '–';
+    if (!b) return a ? '<span class="cu">new</span>' : '–';
+    var p = Math.round(100 * (a - b) / Math.abs(b));
+    return '<span class="' + (p > 0 ? 'cu' : p < 0 ? 'cd' : '') + '">' + (p > 0 ? '+' : p < 0 ? '−' : '') + Math.abs(p) + '%</span>';
+  }
+  // Every SKU: units, price per unit and cost per unit this year against last year, with search, filter and sort
+  var SKU_G = [['units', 'All appliances'], ['gas', 'Gas'], ['electric', 'Electric'], ['wood', 'Wood'], ['bbq', 'BBQs & outdoor'], ['accessories', 'Accessories, venting & parts'], ['all', 'Everything']];
+  var SKU_S = [['units', 'Most units'], ['up', 'Biggest rise in units'], ['down', 'Biggest fall in units'], ['price', 'Biggest price rise'], ['margin', 'Lowest margin']];
+  function skuTable(U) {
+    var box = $('sku-box');
+    if (!box || !U) return;
+    var I = SNAP.items || {}, q = skuState.q.toLowerCase(), g = skuState.g;
+    var rows = U.skus.map(function (x) {
+      var info = I[x[0]] || ['', '', ''];
+      return { sku: x[0], name: info[0], cat: info[1], grp: info[2], u: x[1], lu: x[2], asp: x[1] ? x[3] / x[1] : null, lasp: x[2] ? x[4] / x[2] : null,
+        uc: x[1] ? x[5] / x[1] : null, luc: x[2] ? x[6] / x[2] : null, gm: x[3] > 0 ? 100 * (x[3] - x[5]) / x[3] : null, lgm: x[4] > 0 ? 100 * (x[4] - x[6]) / x[4] : null };
+    }).filter(function (r) {
+      if (g === 'units' ? r.grp === 'accessories' : g !== 'all' && r.grp !== g) return false;
+      return !q || (r.sku + ' ' + r.name + ' ' + r.cat).toLowerCase().indexOf(q) >= 0;
+    });
+    var pc = function (a, b) { return a == null || !b ? null : (a - b) / Math.abs(b); };
+    var by = { units: function (a, b) { return b.u - a.u || b.lu - a.lu; }, up: function (a, b) { return (b.u - b.lu) - (a.u - a.lu); }, down: function (a, b) { return (a.u - a.lu) - (b.u - b.lu); },
+      price: function (a, b) { return (pc(b.asp, b.lasp) || -9) - (pc(a.asp, a.lasp) || -9); }, margin: function (a, b) { return (a.gm == null ? 999 : a.gm) - (b.gm == null ? 999 : b.gm); } }[skuState.sort];
+    rows.sort(by);
+    var tu = 0, tl = 0; rows.forEach(function (r) { tu += r.u; tl += r.lu; });
+    var shown = skuState.all ? rows : rows.slice(0, 30);
+    var sel = function (id, opts, v) { return '<select id="' + id + '">' + opts.map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === v ? ' selected' : '') + '>' + esc(o[1]) + '</option>'; }).join('') + '</select>'; };
+    var pctF = function (v) { return v == null ? '–' : v.toFixed(1) + '%'; };
+    box.innerHTML = '<div class="skuc"><input id="sku-q" type="search" placeholder="Search SKU or name" value="' + esc(skuState.q) + '">' + sel('sku-g', SKU_G, g) + sel('sku-s', SKU_S, skuState.sort) + '</div>' +
+      '<p class="sub skut">' + num(rows.length) + ' SKUs · ' + num(tu) + ' units against ' + num(tl) + ' last year (' + chgC(tu, tl) + ')</p>' +
+      '<div class="tw mtable"><table><thead><tr><th>SKU</th><th>Item</th><th class="r">Units</th><th class="r">Last year</th><th class="r">Change</th><th class="r">Price per unit</th><th class="r hide-s">Last year</th><th class="r">Change</th>' +
+      '<th class="r hide-s" title="Striven keeps one cost per item: today’s cost">Cost per unit</th><th class="r hide-s">Margin</th></tr></thead><tbody>' +
+      shown.map(function (r) {
+        return '<tr><td class="sku">' + esc(r.sku) + '</td><td class="inm" title="' + esc(r.name) + '"><span class="nm2">' + esc(r.name) + '</span><span class="sub">' + esc(r.cat) + '</span></td>' +
+          '<td class="r"><b>' + num(r.u) + '</b></td><td class="r">' + num(r.lu) + '</td><td class="r">' + chgC(r.u, r.lu) + '</td>' +
+          '<td class="r">' + dol(r.asp == null ? null : Math.round(r.asp)) + '</td><td class="r hide-s">' + dol(r.lasp == null ? null : Math.round(r.lasp)) + '</td><td class="r">' + chgC(r.asp, r.lasp) + '</td>' +
+          '<td class="r hide-s">' + dol(r.uc == null ? (r.luc == null ? null : Math.round(r.luc)) : Math.round(r.uc)) + '</td><td class="r hide-s">' + pctF(r.gm) + '</td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      (rows.length > shown.length ? '<button class="more" id="sku-more">Show all ' + num(rows.length) + '</button>' : '') +
+      '<p class="sub">Units and prices are for ' + esc(U.year) + ' so far against the same days last year. Price per unit is before tax and order discounts. Cost is today’s item cost: Striven keeps one cost per item and shows it on every past order too, so a cost change against last year cannot be measured here; margin is this year’s price against today’s cost.</p>';
+    var re = function () { skuState.all = false; skuTable(U); };
+    $('sku-q').addEventListener('input', function () { skuState.q = this.value; var pos = this.selectionStart; re(); var el = $('sku-q'); el.focus(); el.setSelectionRange(pos, pos); });
+    $('sku-g').addEventListener('change', function () { skuState.g = this.value; re(); });
+    $('sku-s').addEventListener('change', function () { skuState.sort = this.value; re(); });
+  }
 
   // ---- Customers quoted and their options
   var OPT_C = ['#B9C3C2', '#CDA453', '#A97E28', '#6E4F12'], OPT_L = ['1 option', '2 options', '3 options', '4 or more'];
@@ -4036,7 +4131,29 @@ var SNAP = __SNAPSHOT_JSON__;
     pipeState = { by: 'stage', cell: null, all: false };
     figures(m); trend(m); quoteMix(m); units(m); types(m); targets(m); collections(m); bridge(m); breakdown(m); steps(m); pipe(m); chase(m);
     buildJump();
+    svcKind = m.kind === 'service';
+    if (svcKind) svcWords(document.body);
   }
+  // Service Work Orders never go to Approved: they go straight to In Progress (the counts already use that date).
+  // In the Service view, every "Approved" wording on the page is said the Service way, including text drawn later.
+  var svcKind = false, SVC_WORDS = [
+    [/Approved SO Total/g, 'In Progress SO Total'], [/Average Approved SO/g, 'Average In Progress SO'], [/Orders Approved/g, 'Orders In Progress'],
+    [/approved the most/g, 'put the most In Progress'], [/ were approved/g, ' went In Progress'], [/ was approved/g, ' went In Progress'],
+    [/orders approved/g, 'orders put In Progress'], [/approved sales orders/g, 'In Progress sales orders'], [/approved orders/g, 'In Progress orders'],
+    [/\\bApproved\\b/g, 'In Progress'], [/\\bapproved\\b/g, 'In Progress']];
+  function svcWords(root) {
+    var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), n;
+    while ((n = w.nextNode())) {
+      var t = n.nodeValue;
+      if (t.indexOf('pprov') < 0 || (n.parentNode.closest && n.parentNode.closest('[data-nosvc]'))) continue;
+      SVC_WORDS.forEach(function (r) { t = t.replace(r[0], r[1]); });
+      if (t !== n.nodeValue) n.nodeValue = t;
+    }
+  }
+  new MutationObserver(function (list) {
+    if (!svcKind) return;
+    list.forEach(function (x) { x.addedNodes.forEach(function (n) { if (n.nodeType === 1) svcWords(n); else if (n.nodeType === 3 && n.parentNode) svcWords(n.parentNode); }); });
+  }).observe(document.body, { childList: true, subtree: true });
   var sel = $('view');
   sel.innerHTML = SNAP.views.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
   sel.value = SNAP.start || SNAP.views[0];
