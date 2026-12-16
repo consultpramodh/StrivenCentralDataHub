@@ -138,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.8.2 · 2026-12-16';
+const BWR_VERSION = '10.9 · 2026-12-16';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1388,6 +1388,7 @@ function doGet(e) {
   console.log('doGet: numbers from ' + BWR_SNAP_SOURCE + ' in ' + (Date.now() - t0) + ' ms');
   const want = e && e.parameter && e.parameter.view;
   snap.start = snap.views.indexOf(want) >= 0 ? want : snap.views[0];
+  snap.meet = !!(e && e.parameter && e.parameter.meet); // ?meet=1 opens the page in meeting mode
   // Read the Striven link patterns on every visit, so setting them works at once (the numbers may be cached for hours).
   snap.links = { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') };
   const json = JSON.stringify(snap).replace(/</g, '\\u003c');
@@ -3385,6 +3386,55 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     body { background: #fff; } .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .picker, .chips, .more, .tabs, .seg { display: none; } .sec { break-inside: avoid; }
   }
+
+  /* ---- Meeting mode: one step per screen, in the order a sales meeting runs */
+  .meetb { flex: none; height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: var(--brass-hi); color: var(--iron); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+  .meetb:hover { filter: brightness(1.08); }
+  #meet-bar, #meet-card { display: none; }
+  body.meet #jump-links, body.meet #dt-all { display: none; }
+  body.meet main > .sec, body.meet main > .datagap { display: none !important; }
+  body.meet main > .sec.meet-on { display: grid !important; border-top: 0; padding-top: 18px; }
+  body.meet .hero { display: none; }
+  body.meet.meet-hero .hero { display: block; min-height: calc(100vh - 140px); }
+  body.meet { padding-bottom: 96px; }
+  body.meet footer { display: none; }
+  body.meet #meet-bar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; background: var(--iron); color: #fff; border-top: 1px solid var(--iron-line); box-shadow: 0 -2px 12px rgba(0,0,0,.2); }
+  #meet-bar .in { display: flex; align-items: center; gap: 16px; width: 100%; max-width: 1600px; margin: 0 auto; padding: 10px 24px; }
+  #meet-bar button { flex: none; height: 44px; min-width: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid rgba(255,255,255,.25); background: transparent; color: #fff; font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+  #meet-bar button:hover:not(:disabled) { background: rgba(255,255,255,.1); }
+  #meet-bar button:disabled { opacity: .35; cursor: default; }
+  #meet-bar #meet-next { background: var(--brass-hi); color: var(--iron); border-color: var(--brass-hi); }
+  #meet-bar .mid { flex: 1 1 auto; min-width: 0; }
+  #meet-bar .st { font-size: 12.5px; letter-spacing: .06em; text-transform: uppercase; color: rgba(255,255,255,.6); }
+  #meet-bar .tt { font-size: 18px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #meet-bar .ask { font-size: 14.5px; color: var(--brass-hi); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #meet-bar .dots { display: flex; gap: 5px; flex: none; }
+  #meet-bar .dots i { width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,.25); cursor: pointer; }
+  #meet-bar .dots i.on { background: var(--brass-hi); }
+  #meet-bar .dots i.done { background: rgba(255,255,255,.6); }
+  #meet-bar #meet-exit { border-color: transparent; color: rgba(255,255,255,.7); }
+  body.meet #meet-card { display: block; padding: 48px 0 24px; min-height: calc(100vh - 170px); }
+  #meet-card .kick { font-size: 14px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); }
+  #meet-card h2 { font-size: clamp(30px, 4vw, 52px); line-height: 1.08; margin: 8px 0 6px; }
+  #meet-card .sub2 { font-size: 19px; color: var(--ink-2); margin: 0 0 28px; }
+  #meet-card ol { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  #meet-card ol li { display: flex; gap: 14px; align-items: baseline; padding: 16px 18px; background: #fff; border: 1px solid var(--rule); border-radius: 12px; cursor: pointer; }
+  #meet-card ol li:hover { border-color: var(--brass); }
+  #meet-card ol li b.n { flex: none; width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: var(--iron); color: #fff; font-size: 14px; }
+  #meet-card ol li span { font-size: 17px; font-weight: 600; }
+  #meet-card ol li small { display: block; font-size: 14px; font-weight: 400; color: var(--ink-3); margin-top: 3px; }
+  #meet-card .take { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+  @media (max-width: 520px) { #meet-card .take { grid-template-columns: minmax(0, 1fr); } }
+  #meet-card .take li { padding: 16px 20px; background: #fff; border: 1px solid var(--rule); border-left: 4px solid var(--brass); border-radius: 10px; font-size: 17px; line-height: 1.5; }
+  #meet-card .take li b { display: block; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 2px; }
+  #meet-card .go { margin-top: 26px; font-size: 15px; color: var(--ink-3); }
+  #meet-card .go kbd { display: inline-block; padding: 1px 7px; border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 5px; background: #fff; font: inherit; font-size: 13px; }
+  @media (max-width: 860px) {
+    .meetb { display: none; }
+    #meet-bar .in { gap: 8px; padding: 8px 10px; } #meet-bar .dots, #meet-bar .ask, #meet-bar #meet-exit { display: none; }
+    #meet-bar button { padding: 0 12px; }
+  }
+  @media print { #meet-bar, .meetb { display: none !important; } }
 .datagap{background:#fdecea;border:1px solid #e0a39b;color:#7a1f14;border-radius:10px;padding:12px 16px;margin:12px 0;font-size:14px;line-height:1.45}.datagap code{background:#fff;padding:1px 5px;border-radius:4px}
 </style>
 </head>
@@ -3399,8 +3449,16 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
     </div>
     <div class="links" id="jump-links"></div>
     <button class="dtall" id="dt-all" type="button">Open all tables</button>
+    <button class="meetb" id="meet-btn" type="button" title="Walk the team through the numbers, one step per screen">Meeting mode</button>
   </div>
 </nav>
+<div id="meet-bar" role="navigation" aria-label="Meeting steps"><div class="in">
+  <button id="meet-prev" type="button" aria-label="Previous step">&#8249; Back</button>
+  <div class="mid"><div class="st" id="meet-st"></div><div class="tt" id="meet-tt"></div><div class="ask" id="meet-ask"></div></div>
+  <div class="dots" id="meet-dots"></div>
+  <button id="meet-next" type="button">Next &#8250;</button>
+  <button id="meet-exit" type="button">Exit</button>
+</div></div>
 <header class="hero">
   <div class="wrap">
     <p class="period" id="period"></p>
@@ -3412,6 +3470,7 @@ const BWR_PAGE_HTML = `<!DOCTYPE html>
 </header>
 
 <main class="wrap">
+  <div id="meet-card" aria-live="polite"></div>
   <section class="sec" id="s-cust" data-nosvc>
     <div class="rail"><h2>Customer lookup</h2>
       <p class="say">Type a customer’s name or an SO number to see everything about them: orders and quotes, what they bought, service, tasks and what is still open.</p></div>
@@ -4788,6 +4847,7 @@ var SNAP = __SNAPSHOT_JSON__;
     buildJump();
     svcKind = m.kind === 'service';
     if (svcKind) svcWords(document.body);
+    meetRefresh();
   }
   // Service Work Orders never go to Approved: they go straight to In Progress (the counts already use that date).
   // In the Service view, every "Approved" wording on the page is said the Service way, including text drawn later.
@@ -4913,7 +4973,117 @@ var SNAP = __SNAPSHOT_JSON__;
   });
   window.addEventListener('beforeprint', function () { Array.prototype.forEach.call(document.querySelectorAll('details.dt, details.hw'), function (d) { d.open = true; }); });
 
+
+  // ---- Meeting mode: the page as a talk, one step per screen, in the order a sales meeting runs.
+  // Agenda, then: the two weeks, targets, what moved the number, stores or reps, the longer view, quotes, what sold,
+  // what is open, and the follow-ups, then the takeaways. A step whose section has nothing for this view is skipped.
+  // Keys: Right arrow / Enter next, Left arrow back, Page Down / Space scroll the step and then move on (presentation
+  // clickers send these), Home = agenda, Esc = leave. Open with ?meet=1 in the link to start in it.
+  var MEET_STEPS = [
+    { id: 'hero', t: 'How the two weeks went', ask: 'What made these two weeks busy or slow?' },
+    { id: 's-targets', t: 'Where we stand against target', ask: 'Which store needs help to close the month, and how?' },
+    { id: 's-bridge', t: 'What moved the number', ask: 'More orders, or bigger orders: which do we push next?' },
+    { id: 's-break', t: 'Store by store', ask: 'Who had a strong two weeks, and what did they do differently?' },
+    { id: 's-trend', t: 'The longer view', ask: 'Are we ahead of last year, and is the gap growing or closing?' },
+    { id: 's-quotes', t: 'Quotes and options', ask: 'Are we giving every customer options on every job?' },
+    { id: 's-units', t: 'What we sold', ask: 'Which products are moving, and which have stalled?' },
+    { id: 's-svcitems', t: 'Parts and accessories', ask: 'Which parts should we keep on the trucks?' },
+    { id: 's-pipe', t: 'What is still open', ask: 'Which old quotes do we close out, and which do we chase?' },
+    { id: 's-chase', t: 'This week’s follow-ups', ask: 'Who owns each of these, and by when?' }
+  ];
+  var meetOn = false, meetAt = 0, meetList = [];
+  function meetSteps() {
+    var bt = $('break-title') && $('break-title').textContent;
+    var list = MEET_STEPS.filter(function (x) { return x.id === 'hero' || ($(x.id) && $(x.id).style.display !== 'none'); }).map(function (x) {
+      return x.id === 's-break' && /sales rep/i.test(bt || '') ? { id: x.id, t: 'Rep by rep', ask: x.ask } : x;
+    });
+    return [{ id: 'agenda', t: 'Agenda' }].concat(list, [{ id: 'wrap', t: 'What we take away' }]);
+  }
+  function firstLine(id) {
+    var el = $(id), t = el ? el.textContent.replace(/\\s+/g, ' ').trim() : '';
+    var m = t.match(/^.*?[.!?](\\s|$)/);
+    return m && m[0].length > 30 ? m[0].trim() : t.slice(0, 220);
+  }
+  function meetCard(step) {
+    var c = $('meet-card');
+    if (step.id === 'agenda') {
+      c.innerHTML = '<div class="kick">Sales meeting · ' + esc(sel.value) + '</div><h2>' + esc(SNAP.cur) + '</h2>' +
+        '<p class="sub2">Against ' + esc(SNAP.prev) + '. ' + esc($('title').textContent) + '.</p><ol>' +
+        meetList.slice(1, -1).map(function (x, i) {
+          return '<li data-go="' + (i + 1) + '"><b class="n">' + (i + 1) + '</b><span>' + esc(x.t) + '<small>' + esc(x.ask || '') + '</small></span></li>';
+        }).join('') + '</ol><p class="go">Press <kbd>&#8594;</kbd> or a presentation clicker to start. <kbd>Esc</kbd> leaves meeting mode. The store picker above changes the whole meeting.</p>';
+    } else {
+      var says = { hero: 'lede', 's-targets': 'targets-say', 's-bridge': 'bridge-say', 's-break': 'break-say', 's-trend': 'trend-say',
+        's-quotes': 'quotes-say', 's-units': 'units-say', 's-svcitems': 'svci-say', 's-pipe': 'pipe-say', 's-chase': 'chase-say' };
+      c.innerHTML = '<div class="kick">Wrap-up · ' + esc(sel.value) + ' · ' + esc(SNAP.cur) + '</div><h2>What we take away</h2>' +
+        '<p class="sub2">One line from each step. The follow-ups are the work for this week.</p><ul class="take">' +
+        meetList.slice(1, -1).map(function (x) { var t = firstLine(says[x.id]); return t ? '<li><b>' + esc(x.t) + '</b>' + esc(t) + '</li>' : ''; }).join('') + '</ul>';
+    }
+    Array.prototype.forEach.call(c.querySelectorAll('[data-go]'), function (li) { li.addEventListener('click', function () { meetGo(+li.getAttribute('data-go')); }); });
+    if (svcKind) svcWords(c);
+  }
+  function meetGo(i) {
+    meetList = meetSteps();
+    meetAt = Math.max(0, Math.min(i, meetList.length - 1));
+    var step = meetList[meetAt];
+    Array.prototype.forEach.call(document.querySelectorAll('main > .sec'), function (s) { s.classList.toggle('meet-on', s.id === step.id); });
+    document.body.classList.toggle('meet-hero', step.id === 'hero');
+    var card = step.id === 'agenda' || step.id === 'wrap';
+    $('meet-card').style.display = card ? '' : 'none';
+    if (card) meetCard(step); else $('meet-card').innerHTML = '';
+    $('meet-st').textContent = (meetAt === 0 ? 'Start' : meetAt === meetList.length - 1 ? 'End' : 'Step ' + meetAt + ' of ' + (meetList.length - 2));
+    $('meet-tt').textContent = step.t;
+    $('meet-ask').textContent = step.ask ? 'Ask the team: ' + step.ask : '';
+    $('meet-dots').innerHTML = meetList.map(function (x, j) { return '<i class="' + (j === meetAt ? 'on' : j < meetAt ? 'done' : '') + '" title="' + esc(x.t) + '" data-j="' + j + '"></i>'; }).join('');
+    $('meet-prev').disabled = meetAt === 0;
+    $('meet-next').innerHTML = meetAt === meetList.length - 1 ? 'Finish' : meetAt === 0 ? 'Start &#8250;' : 'Next &#8250;';
+    window.scrollTo(0, 0);
+    try { history.replaceState(null, '', '#meet-' + meetAt); } catch (e) { /* not allowed inside Apps Script */ }
+  }
+  function meetStart(at) {
+    meetOn = true;
+    document.body.classList.add('meet');
+    $('meet-btn').textContent = 'Exit meeting';
+    meetGo(at || 0);
+    var d = document.documentElement;
+    try { if (d.requestFullscreen && !document.fullscreenElement) d.requestFullscreen().catch(function () {}); } catch (e) { /* fine without */ }
+  }
+  function meetStop() {
+    meetOn = false;
+    document.body.classList.remove('meet', 'meet-hero');
+    Array.prototype.forEach.call(document.querySelectorAll('main > .sec.meet-on'), function (s) { s.classList.remove('meet-on'); });
+    $('meet-card').innerHTML = '';
+    $('meet-btn').textContent = 'Meeting mode';
+    try { if (document.fullscreenElement) document.exitFullscreen(); } catch (e) { /* fine */ }
+    buildJump();
+  }
+  function meetRefresh() { if (meetOn) meetGo(meetAt); }
+  $('meet-btn').addEventListener('click', function () { if (meetOn) meetStop(); else meetStart(0); });
+  $('meet-prev').addEventListener('click', function () { meetGo(meetAt - 1); });
+  $('meet-next').addEventListener('click', function () { if (meetAt === meetList.length - 1) meetStop(); else meetGo(meetAt + 1); });
+  $('meet-exit').addEventListener('click', meetStop);
+  $('meet-dots').addEventListener('click', function (e) { var j = e.target.getAttribute && e.target.getAttribute('data-j'); if (j !== null && j !== undefined) meetGo(+j); });
+  document.addEventListener('keydown', function (e) {
+    if (!meetOn || e.altKey || e.ctrlKey || e.metaKey) return;
+    var tg = e.target && e.target.tagName;
+    if (tg === 'INPUT' || tg === 'SELECT' || tg === 'TEXTAREA') return;
+    var atEnd = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 8, atTop = window.scrollY < 8;
+    var k = e.key;
+    if (k === 'ArrowRight' || (k === 'Enter' && tg !== 'BUTTON' && tg !== 'A' && tg !== 'TD')) { e.preventDefault(); if (meetAt < meetList.length - 1) meetGo(meetAt + 1); }
+    else if (k === 'ArrowLeft') { e.preventDefault(); meetGo(meetAt - 1); }
+    else if (k === 'PageDown' || (k === ' ' && tg !== 'BUTTON')) {
+      e.preventDefault();
+      if (!atEnd) window.scrollBy({ top: window.innerHeight * 0.8, behavior: 'smooth' }); else if (meetAt < meetList.length - 1) meetGo(meetAt + 1);
+    } else if (k === 'PageUp') {
+      e.preventDefault();
+      if (!atTop) window.scrollBy({ top: -window.innerHeight * 0.8, behavior: 'smooth' }); else meetGo(meetAt - 1);
+    } else if (k === 'Home') { e.preventDefault(); meetGo(0); }
+    else if (k === 'End') { e.preventDefault(); meetGo(meetList.length - 1); }
+    else if (k === 'Escape') { meetStop(); }
+  });
+
   render(sel.value);
+  if (SNAP.meet || /^#meet/.test(location.hash || '')) meetStart(+((location.hash || '').replace('#meet-', '')) || 0);
 
   // ---- One tooltip for every chart: follows the pointer, and opens on tap on phones and tablets
   var tip = $('tip');
