@@ -138,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.7 · 2026-12-15';
+const BWR_VERSION = '10.8 · 2026-12-16';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -176,7 +176,7 @@ const BWR = {
   MONTHS: 13,                      // months in the monthly trend (this month and the 12 before it)
   TARGET_BAND: 0.05,               // "On target" = projected month end within ±5% of the target
   TARGET_GROWTH: 0.10,             // Automatic target: the same month last year + 10% (per store, Approved SO Total)
-  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS', items: 'BWR_ITEM_SALES', soItems: 'BWR_SO_ITEMS', profiles: 'BWR_PROFILES' },
+  SHEETS: { orders: 'BWR_ORDERS', tasks: 'BWR_TASKS', state: 'BWR_STATE', usage: 'API_USAGE_LOG', targets: 'BWR_TARGETS', tx: 'BWR_TRANSACTIONS', items: 'BWR_ITEM_SALES', soItems: 'BWR_SO_ITEMS', profiles: 'BWR_PROFILES', snap: 'BWR_SNAPSHOT' },
   // oldProp: where v7.0/7.1 kept the id of the separate spreadsheet. urlProp: optional link to the web page.
   // Links into Striven. Open any sales order (and any customer) in Striven and paste the address bar here, or into the
   // Script Property named in brackets (it wins). The record's number in the pasted link is swapped for each order's
@@ -1390,6 +1390,13 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
         try { const old = JSON.parse(keys.map(k => got[k]).join('')); if (old && old.version === BWR_VERSION) return old; } catch (e) { /* rebuild below */ }
       }
     }
+    // Not in the cache (it lasts 6 hours at most, and Google may drop it sooner): the copy saved in the Hub tab
+    // BWR_SNAPSHOT takes a second to read; rebuilding from every order takes much longer.
+    try {
+      const json = bwrReadSnapCopy_();
+      const old = json && JSON.parse(json);
+      if (old && old.version === BWR_VERSION) { bwrCacheSnap_(cache, K, json); return old; }
+    } catch (e) { Logger.log('Snapshot copy unreadable (' + e + '); rebuilding.'); }
   }
   inputs = inputs || bwrLoadModelInputs_(SpreadsheetApp.openById(BWR.SHEET_ID));
   const s = bwrBuildSnapshot_(inputs, periodEnd || bwrLastPeriodEnd_());
@@ -1405,14 +1412,38 @@ function bwrSnapshotData_(force, periodEnd, inputs) {
   };
   // Cache values are limited to 100 KB: store the JSON in pieces (30,000 characters stay under that even when
   // every character takes 3 bytes).
-  const json = JSON.stringify(snap), parts = {};
+  const json = JSON.stringify(snap);
+  bwrCacheSnap_(cache, K, json);
+  try { bwrWriteSnapCopy_(json); } catch (e) { Logger.log('Snapshot copy not saved to the Hub (' + e + ').'); }
+  return snap;
+}
+
+function bwrCacheSnap_(cache, K, json) {
+  const parts = {};
   let n = 0;
   for (let i = 0; i < json.length; i += 30000) parts[K + (n++)] = json.slice(i, i + 30000);
   try {
     cache.putAll(parts, BWR.SNAPSHOT.cacheSecs);
     cache.put(K + 'N', String(n), BWR.SNAPSHOT.cacheSecs);
-  } catch (e) { Logger.log('Snapshot not cached (' + e + '); the page will build it on each visit.'); }
-  return snap;
+  } catch (e) { Logger.log('Snapshot not cached (' + e + ').'); }
+}
+
+/** The page's numbers as JSON in the Hub tab BWR_SNAPSHOT, one 45,000-character piece per row (a cell holds 50,000). */
+function bwrWriteSnapCopy_(json) {
+  const ss = SpreadsheetApp.openById(BWR.SHEET_ID);
+  const sh = bwrEnsureSheet_(ss, BWR.SHEETS.snap, ['Part', 'Json']);
+  const rows = [];
+  for (let i = 0, j = 0; i < json.length; i += 45000, j++) rows.push([j, json.slice(i, i + 45000)]);
+  const rng = sh.getRange(2, 1, rows.length, 2);
+  rng.setNumberFormat('@');
+  rng.setValues(rows);
+  if (sh.getLastRow() > rows.length + 1) sh.getRange(rows.length + 2, 1, sh.getLastRow() - rows.length - 1, 2).clearContent();
+}
+function bwrReadSnapCopy_() {
+  const sh = SpreadsheetApp.openById(BWR.SHEET_ID).getSheetByName(BWR.SHEETS.snap);
+  if (!sh || sh.getLastRow() < 2) return '';
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().filter(r => r[1] !== '')
+    .sort((a, b) => a[0] - b[0]).map(r => String(r[1])).join('');
 }
 
 /** The newest day any order in the Hub was created or approved: a warning on the page when the Hub has fallen behind. */
@@ -2300,7 +2331,7 @@ function bwrPutLong_(cache, key, str, sheetRows) {
   const parts = {}; let n = 0;
   for (let i = 0; i < str.length; i += 30000) parts[key + '_' + (n++)] = str.slice(i, i + 30000);
   parts[key + '_N'] = String(n);
-  try { cache.putAll(parts, BWR.SNAPSHOT.cacheSecs); } catch (e) { /* the sheet copy still has it */ }
+  if (cache) try { cache.putAll(parts, BWR.SNAPSHOT.cacheSecs); } catch (e) { /* the sheet copy still has it */ }
   if (sheetRows) for (let i = 0, j = 0; i < str.length; i += 45000, j++) sheetRows.push([key, j, str.slice(i, i + 45000)]);
 }
 /** Reads what bwrPutLong_ saved: from the cache, else from BWR_PROFILES (and puts it back in the cache). */
@@ -2317,7 +2348,11 @@ function bwrGetLong_(key) {
   const at = []; keysCol.forEach((r, i) => { if (String(r[0]) === key) at.push(i + 2); });
   if (!at.length) return '';
   const str = sh.getRange(at[0], 2, at[at.length - 1] - at[0] + 1, 2).getValues().sort((a, b) => a[0] - b[0]).map(r => String(r[1])).join('');
-  bwrPutLong_(cache, key, str, null);
+  // Kept for an hour only: enough for a few lookups, without filling the cache the page's numbers live in.
+  const parts = {}; let m = 0;
+  for (let i = 0; i < str.length; i += 30000) parts[key + '_' + (m++)] = str.slice(i, i + 30000);
+  parts[key + '_N'] = String(m);
+  try { cache.putAll(parts, key === 'BWR_CPX' ? BWR.SNAPSHOT.cacheSecs : 3600); } catch (e) { /* read from the sheet next time */ }
   return str;
 }
 
@@ -2330,7 +2365,11 @@ function bwrBuildProfiles() {
     const P = bwrBuildProfiles_(inputs, bwrReadSoItems_(ss), bwrToday_());
     const cache = CacheService.getScriptCache(), rows = [];
     bwrPutLong_(cache, 'BWR_CPX', JSON.stringify({ v: BWR.PROFILE_FORMAT, built: bwrNowStamp_(), index: P.index, numbers: P.numbers }), rows);
-    for (let b = 0; b < BWR.PROFILE_BUCKETS; b++) bwrPutLong_(cache, 'BWR_CP' + b, JSON.stringify(P.buckets[b] || {}), rows);
+    // The pieces go to the sheet only: putting all of them in the cache (several MB) pushed the page's numbers out of
+    // it, so every visit rebuilt them. A piece is cached when a lookup first needs it. Old cached pieces are dropped.
+    const old = [];
+    for (let b = 0; b < BWR.PROFILE_BUCKETS; b++) { bwrPutLong_(null, 'BWR_CP' + b, JSON.stringify(P.buckets[b] || {}), rows); old.push('BWR_CP' + b + '_N'); }
+    try { cache.removeAll(old); } catch (e) { /* they expire anyway */ }
     const sh = bwrEnsureSheet_(ss, BWR.SHEETS.profiles, BWR_PROFILE_COLS);
     if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, BWR_PROFILE_COLS.length).clearContent();
     sh.getRange(2, 1, rows.length, BWR_PROFILE_COLS.length).setNumberFormat('@');
