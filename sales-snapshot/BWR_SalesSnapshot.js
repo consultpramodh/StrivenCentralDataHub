@@ -138,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.8 · 2026-12-16';
+const BWR_VERSION = '10.8.1 · 2026-12-16';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -3855,7 +3855,7 @@ var SNAP = __SNAPSHOT_JSON__;
       '<th class="r hide-s">SO Total</th></tr></thead><tbody>' + rows + '</tbody></table></div>');
   }
 
-  // ---- Open sales orders: by status, then by age (every open order, from SNAP.open), split by status, store or SO Type
+  // ---- Open sales orders: by status, then by age (every open order, from SNAP.open), split by status, store, Sales Rep or SO Type
   var PIPE = ['#8FA9C1', '#6488AA', '#3F678C', '#1F3F5F'], STAGES = ['quote', 'todo', 'done', 'notask'];
   // SNAP.open rows: [SOId, SO number, customer, customer id, store, segment, SO Type, Sales Rep, SO Total, stage, days]
   var O = { id: 0, so: 1, cust: 2, cid: 3, store: 4, seg: 5, type: 6, rep: 7, usd: 8, stage: 9, days: 10 };
@@ -3906,10 +3906,9 @@ var SNAP = __SNAPSHOT_JSON__;
 
     // Age matrix
     var oneStore = !!(m.openFilter && m.openFilter.store);
-    var SPL = [['stage', 'Status'], [oneStore ? 'rep' : 'store', oneStore ? 'Sales Rep' : 'Store'], ['type', 'SO Type']];
+    var SPL = [['stage', 'Status']].concat(oneStore ? [] : [['store', 'Store']], [['rep', 'Sales Rep'], ['type', 'SO Type']]);
     if (pipeState.by === 'store' && oneStore) pipeState.by = 'rep';
-    if (pipeState.by === 'rep' && !oneStore) pipeState.by = 'store';
-    var keyOf = { stage: function (o) { return o[O.stage]; }, store: unitOf, rep: function (o) { return o[O.rep]; }, type: function (o) { return o[O.type]; } }[pipeState.by];
+    var keyOf = { stage: function (o) { return o[O.stage]; }, store: unitOf, rep: function (o) { return o[O.rep] || '(no Sales Rep)'; }, type: function (o) { return o[O.type] || '(no SO Type)'; } }[pipeState.by];
     var nameOf = function (k) { return pipeState.by === 'stage' ? stageLabel(k, m) : k; };
     var cells = {}, rowsT = {};
     list.forEach(function (o) {
