@@ -138,7 +138,7 @@
 const Striven_SOStatus_ReportAPI = '';
 const Striven_TasksVsSO_ReportAPI = '';
 
-const BWR_VERSION = '10.9 · 2026-12-16';
+const BWR_VERSION = '11.0 · 2026-12-17';
 
 const BWR = {
   TZ: 'America/Toronto',
@@ -1381,7 +1381,11 @@ function bwrLink_(pattern, id) {
  * after that the first visitor's page builds them again (a few seconds).
  * ========================================================================= */
 
-function doGet(e) {
+/**
+ * The Sales page. The web app's doGet lives in Portal.js (the site with Overview, Sales, Pre-inspections and Open
+ * balances); it calls this for ?page=sales. navHtml is the site's top navigation, put at the top of the page.
+ */
+function bwrSalesPage_(e, navHtml) {
   const t0 = Date.now();
   const snap = bwrSnapshotData_(false);
   // Shown in Executions > doGet > Cloud logs: where the numbers came from and how long that took.
@@ -1392,9 +1396,10 @@ function doGet(e) {
   // Read the Striven link patterns on every visit, so setting them works at once (the numbers may be cached for hours).
   snap.links = { order: bwrLinkPattern_('order'), customer: bwrLinkPattern_('customer') };
   const json = JSON.stringify(snap).replace(/</g, '\\u003c');
-  const html = BWR_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => json); // a function: "$" in the data must stay as it is
+  let html = BWR_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => json); // a function: "$" in the data must stay as it is
+  if (navHtml) html = html.replace('<body>', () => '<body>' + navHtml);
   return HtmlService.createHtmlOutput(html)
-    .setTitle('Sales Snapshot | Classic Fireplace & BBQ Store')
+    .setTitle('Sales | Classic Fireplace & BBQ Store')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
