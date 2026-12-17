@@ -8,7 +8,7 @@
     --bg: #fbfbf9; --surface: #ffffff; --ink: #1d1d1f; --ink-2: #424245; --ink-3: #6e6e73; --ink-4: #a1a1a6;
     --line: #e8e8ed; --fill: #f2f2f4; --accent: #b8862b; --accent-ink: #8a6418;
     --good: #1f7a4d; --good-bg: #e7f4ec; --bad: #c0392b; --bad-bg: #fbeceb; --warn: #9a5b00; --warn-bg: #fdf3e1;
-    --won: #1f7a4d; --open: #3a6fb7; --stalled: #d7952c; --none: #c7c7cc; --lost: #8e6fc4;
+    --won: #008a17; --open: #257de0; --stalled: #f2a600; --none: #c2c2c2; --lost: #6a4ce2;
     --r: 20px; --r-s: 12px;
     --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     --display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -131,6 +131,53 @@
   .irow { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 15px; } .irow:first-of-type { border-top: 0; }
   .foot p { margin: 0 0 8px; max-width: 110ch; } .foot b { color: var(--ink-3); }
 
+  /* Charts */
+  .hb { display: grid; gap: 14px; }
+  .hb-r { display: grid; grid-template-columns: minmax(0, 38%) minmax(0, 1fr); gap: 14px; align-items: center; }
+  .hb-l { min-width: 0; font-size: 14px; line-height: 1.3; } .hb-l span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .hb-l small { display: block; color: var(--ink-3); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hb-t { display: flex; align-items: center; gap: 8px; min-width: 0; height: 22px; }
+  .hb-t i { display: block; height: 16px; min-width: 3px; border-radius: 0 4px 4px 0; transition: filter .15s; outline: none; }
+  .hb-v { font-size: 13.5px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .hb.wide .hb-r { grid-template-columns: minmax(0, 30%) minmax(0, 1fr); }
+  .cc { display: flex; align-items: stretch; gap: 2px; border-bottom: 1px solid #c2c2c2; padding-top: 4px; }
+  .cc-c { flex: 1 1 0; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; min-width: 0; position: relative; }
+  .cc-c i { display: block; width: 100%; max-width: 24px; border-radius: 4px 4px 0 0; outline: none; transition: filter .15s; }
+  .cc-n { font-size: 12.5px; font-weight: 600; margin-bottom: 5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .cc-m { position: absolute; top: 100%; margin-top: 7px; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+  .cc-wrap { padding-bottom: 26px; }
+  .ts { display: flex; gap: 2px; height: 28px; }
+  .ts i { display: flex; align-items: center; min-width: 3px; border-radius: 4px; font-style: normal; font-size: 12.5px; font-weight: 600; padding: 0 8px; overflow: visible; white-space: nowrap; outline: none; transition: filter .15s; }
+  .lg { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 12px; font-size: 13px; color: var(--ink-2); }
+  .lg span { display: inline-flex; align-items: center; gap: 6px; } .lg span i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; } .lg b { font-weight: 600; color: var(--ink); }
+  .mt { position: relative; height: 10px; border-radius: 999px; }
+  .mt > i { display: block; height: 100%; border-radius: 999px; }
+  .mt-k { position: absolute; top: -6px; bottom: -6px; width: 0; border-left: 1.5px dashed #666; outline: none; }
+  .mt-k:after { content: ""; position: absolute; left: -8px; right: -8px; top: 0; bottom: 0; }
+  [data-tip]:hover, [data-tip]:focus-visible { filter: brightness(1.12) saturate(1.05); }
+  [data-tip]:focus-visible { box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--ink); }
+  #tip { position: fixed; z-index: 50; pointer-events: none; background: #fff; border-radius: 10px; padding: 8px 12px; box-shadow: 0 6px 24px rgba(0,0,0,.14), 0 0 0 1px rgba(0,0,0,.06); font-size: 13px; max-width: 280px; }
+  #tip b { display: block; font-size: 15px; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; } #tip span { color: var(--ink-3); }
+  #tip[hidden] { display: none; }
+  .ch-h { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13.5px; color: var(--ink-3); margin: 0 0 12px; }
+  .ch-h b { color: var(--ink); font-weight: 600; }
+  .blk { margin-top: 22px; }
+  .st { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; white-space: nowrap; }
+  .st.good { background: #e5f6e8; color: #006c10; } .st.warn { background: #fff4d6; color: #7a5200; } .st.bad { background: #fdeaea; color: #a32223; }
+  .tile .t .tid { color: var(--ink); font-size: 15px; font-weight: 600; }
+  .tid { display: inline-flex; align-items: center; gap: 10px; }
+  .tid i { width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center; color: #fff; font-style: normal; font-size: 13px; font-weight: 700; }
+  .tile { box-shadow: inset 0 4px 0 var(--hue, transparent), 0 1px 2px rgba(0,0,0,.04), 0 0 0 1px rgba(0,0,0,.035); }
+  .tile:hover { box-shadow: inset 0 4px 0 var(--hue, transparent), 0 12px 32px rgba(0,0,0,.08), 0 0 0 1px rgba(0,0,0,.04); }
+  .tile .big { margin: 18px 0 6px; }
+  .duo { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: auto; padding-top: 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--ink-3); }
+  .duo b { display: block; font-size: 17px; font-weight: 650; color: var(--ink); letter-spacing: -.01em; }
+  .att { padding: 22px 28px; } .att .hb-r { grid-template-columns: minmax(0, 40%) minmax(0, 1fr); }
+  .att a.hb-r { text-decoration: none; color: inherit; padding: 6px 0; border-radius: 8px; }
+  .ic2 { width: 30px; height: 30px; border-radius: 9px; display: inline-grid !important; place-items: center; color: #fff; font-weight: 700; font-size: 13px; margin-right: 10px; vertical-align: middle; flex: none; }
+  .att .hb-l { display: flex; align-items: center; } .att .hb-l > div { min-width: 0; }
+  .kpi .mt { margin-top: 12px; }
+  .tl { display: flex; gap: 2px; height: 28px; margin: 8px 0 10px; } .tl i { border-radius: 4px; display: flex; align-items: center; padding: 0 10px; color: #fff; font-style: normal; font-size: 12.5px; font-weight: 600; white-space: nowrap; min-width: 3px; outline: none; }
   /* Loading: a quiet placeholder while a report arrives */
   .sk { background: linear-gradient(90deg, #eeeef1 0%, #f7f7f9 50%, #eeeef1 100%); background-size: 200% 100%; animation: sk 1.4s ease-in-out infinite; border-radius: 10px; }
   @keyframes sk { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
@@ -150,6 +197,7 @@
 
   @media (max-width: 1080px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g3 { grid-template-columns: minmax(0, 1fr); } .tile { min-height: 0; } }
   @media (max-width: 720px) {
+    .hb-r, .att .hb-r, .hb.wide .hb-r { grid-template-columns: minmax(0, 1fr); gap: 4px; } .att { padding: 18px; }
     .wrap { padding-left: 16px; padding-right: 16px; } main.wrap { padding-top: 32px; padding-bottom: 72px; }
     .g4, .g2 { grid-template-columns: minmax(0, 1fr); } .g4.keep2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .card { padding: 22px; border-radius: 18px; } .card.tight { padding: 4px 0; }
@@ -215,6 +263,70 @@ var D = __PORTAL_DATA__;
   function seg(id, opts, cur) { return '<div class="seg" role="group" id="' + id + '">' + opts.map(function (o) { return '<button data-v="' + esc(o[0]) + '" aria-pressed="' + (o[0] === cur) + '">' + esc(o[1]) + '</button>'; }).join('') + '</div>'; }
   function errCard(what, e) { return '<div class="err"><b>' + esc(what) + ' could not be loaded.</b> ' + esc(e) + '</div>'; }
   function link(page) { return (D.urls && D.urls[page]) || ('?page=' + page); }
+
+  // =====================================================================
+  // Charts: small, plain-HTML pieces (bars, columns, one-whole bars, meters) with one shared tooltip.
+  // Each report keeps its own colour everywhere: Sales blue, Pre-inspections aqua, Open balances orange.
+  // =====================================================================
+  var HUE = { sales: '#257de0', pre: '#00b894', balances: '#f47230' };
+  var WASH = { sales: '#e8f1fc', pre: '#e0f6f0', balances: '#feeee5' };
+  var SOFT = { sales: '#9dc8f7', pre: '#8fdcc8', balances: '#f9c3a3' };
+  var STAGE_C = { won: '#008a17', open: '#257de0', stalled: '#f2a600', lost: '#6a4ce2', none: '#c2c2c2' };
+  var AGE_C = ['#f79055', '#f06a26', '#d0551a', '#a84212', '#7a2e0b'];   // ageing: one orange ramp, light (new) to dark (old)
+  var INK_ON = function (c) { return c === '#f2a600' || c === '#c2c2c2' || c === '#f79055' || c === '#fbb315' ? '#0b0b0b' : '#fff'; };
+  function usdC(n) { if (n == null || isNaN(n)) return '—'; var a = Math.abs(n), s = n < 0 ? '−$' : '$'; return a >= 1e6 ? s + (a / 1e6).toFixed(a >= 1e7 ? 1 : 2).replace(/\.?0+$/, '') + 'M' : a >= 1e3 ? s + Math.round(a / 1e3) + 'K' : s + Math.round(a); }
+  function tipA(v, l) { return ' data-tip="' + esc(v) + '" data-tl="' + esc(l || '') + '" tabindex="0"'; }
+  // Ranked horizontal bars: [{label, sub, v, txt, color, tip, attrs}]
+  function hbars(items, o) {
+    o = o || {}; var max = o.max || Math.max.apply(null, items.map(function (x) { return x.v || 0; }).concat([1]));
+    return '<div class="hb' + (o.cls ? ' ' + o.cls : '') + '">' + items.map(function (x) {
+      var f = Math.max(0, (x.v || 0) / max);
+      return '<div class="hb-r"' + (x.attrs || '') + '><div class="hb-l"><span>' + (x.labelHtml || esc(x.label)) + '</span>' + (x.sub ? '<small>' + esc(x.sub) + '</small>' : '') + '</div>' +
+        '<div class="hb-t"><i style="width:calc((100% - ' + (o.room || 64) + 'px) * ' + f.toFixed(4) + ');background:' + (x.color || o.color || HUE.sales) + '"' + tipA(x.tip || x.txt, x.label) + '></i><span class="hb-v">' + x.txt + '</span></div></div>';
+    }).join('') + '</div>';
+  }
+  // Columns from one baseline: [{label, v, txt, color, tip, attrs}]
+  function colChart(items, o) {
+    o = o || {}; var max = Math.max.apply(null, items.map(function (x) { return x.v || 0; }).concat([1]));
+    return '<div class="cc" style="height:' + (o.h || 150) + 'px">' + items.map(function (x) {
+      return '<div class="cc-c"' + (x.attrs || '') + '><span class="cc-n">' + x.txt + '</span><i style="height:' + Math.max(x.v > 0 ? 2 : 0, 100 * (x.v || 0) / max).toFixed(2) + '%;background:' + x.color + (x.ring ? ';box-shadow:0 0 0 2px #fff,0 0 0 4px ' + x.ring : '') + '"' + tipA(x.tip || x.txt, x.full || x.label) + '></i><span class="cc-m">' + esc(x.label) + '</span></div>';
+    }).join('') + '</div>';
+  }
+  // One whole split into parts (28px): [{name, v, color, txt, tip}]. A part's number prints inside only when it fits.
+  function tallSeg(parts, o) {
+    o = o || {}; var tot = parts.reduce(function (a, x) { return a + (x.v || 0); }, 0) || 1, shown = parts.filter(function (x) { return x.v > 0; });
+    var bar = '<div class="ts" role="img" aria-label="' + esc(shown.map(function (x) { return x.name + ' ' + (x.tip || x.txt); }).join(', ')) + '">' + shown.map(function (x) {
+      var f = x.v / tot, lab = x.txt || pct(f);
+      return '<i style="flex:' + x.v + ' 1 0;background:' + x.color + ';color:' + INK_ON(x.color) + '"' + tipA(x.tip || lab, x.name) + (x.attrs || '') + '>' + (f >= (o.fit || 0.11) ? '<span>' + lab + '</span>' : '') + '</i>';
+    }).join('') + '</div>';
+    var leg = '<div class="lg">' + shown.map(function (x) {
+      var f = x.v / tot; return '<span' + (x.attrs || '') + '><i style="background:' + x.color + '"></i>' + esc(x.name) + (f < (o.fit || 0.11) ? ' <b>' + (x.txt || pct(f)) + '</b>' : '') + '</span>';
+    }).join('') + '</div>';
+    return bar + leg;
+  }
+  // A meter: how much of a limit is used. mark = {at (0..1+), label} draws the dashed reference line.
+  function meterBar(frac, color, track, mark) {
+    var w = Math.max(0, Math.min(1, frac || 0));
+    return '<div class="mt" style="background:' + track + '"><i style="width:' + (100 * w).toFixed(2) + '%;background:' + color + '"></i>' +
+      (mark && mark.at != null ? '<b class="mt-k" style="left:' + (100 * Math.min(1, Math.max(0, mark.at))).toFixed(2) + '%"' + tipA(mark.tip || mark.label, mark.name || '') + '></b>' : '') + '</div>';
+  }
+  // Tooltip: one for the whole site; the hovered or focused mark's own value and name.
+  (function () {
+    var tip = document.createElement('div'); tip.id = 'tip'; tip.setAttribute('role', 'tooltip'); tip.hidden = true;
+    var v = document.createElement('b'), l = document.createElement('span'); tip.appendChild(v); tip.appendChild(l);
+    document.addEventListener('DOMContentLoaded', function () { document.body.appendChild(tip); });
+    if (document.body) document.body.appendChild(tip);
+    function show(el, x, y) {
+      v.textContent = el.getAttribute('data-tip'); l.textContent = el.getAttribute('data-tl') || ''; tip.hidden = false;
+      var r = tip.getBoundingClientRect(), W = window.innerWidth;
+      tip.style.left = Math.max(8, Math.min(W - r.width - 8, x - r.width / 2)) + 'px';
+      tip.style.top = (y - r.height - 12 < 60 ? y + 18 : y - r.height - 12) + 'px';
+    }
+    document.addEventListener('pointermove', function (e) { var el = e.target.closest && e.target.closest('[data-tip]'); if (el) show(el, e.clientX, e.clientY); else tip.hidden = true; });
+    document.addEventListener('focusin', function (e) { var el = e.target.closest && e.target.closest('[data-tip]'); if (!el) return; var r = el.getBoundingClientRect(); show(el, r.left + r.width / 2, r.top); });
+    document.addEventListener('focusout', function () { tip.hidden = true; });
+    document.addEventListener('scroll', function () { tip.hidden = true; }, true);
+  })();
 
   // ---------- Pre-inspections: the Pre-inspect Conversion Report's rules (its buildModel and visit selection),
   // run here on the trimmed Striven rows the server sends, so the filters answer instantly. Keep in step with that script.
@@ -398,60 +510,88 @@ var D = __PORTAL_DATA__;
     var h = new Date().getHours(), hi = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
     var out = '<div class="head"><div><p class="eyebrow">' + esc(nice(D.today)) + '</p><h1>' + hi + '.</h1>' +
       '<p class="lede">Sales, pre-inspections and open balances, in one place. Pick a card for the full report.</p></div></div><div class="grid g3">';
-    // Sales
+    var head = function (kind, title, letter, meta) {
+      return '<div class="t"><span class="tid"><i style="background:' + HUE[kind] + '">' + letter + '</i>' + title + '</span><span>' + meta + '</span></div>';
+    };
+    var tileOpen = function (kind) { return '<a class="card tile" style="--hue:' + HUE[kind] + '" href="' + esc(link(kind)) + '" target="_top">'; };
+
+    // Sales: this fortnight against the one before and last year, and the month against its target
     var s = D.sales;
     if (!s) out += loadingCard('Sales');
     else if (s.error) out += '<div class="card">' + errCard('Sales', s.error) + '</div>';
     else {
       var a = s.approved || {};
-      out += '<a class="card tile" href="' + esc(link('sales')) + '" target="_top"><div class="t">Sales <span>' + esc(s.cur) + '</span></div>' +
-        '<div class="big">' + usd(a.value) + '</div><div class="cap">Approved SO Total, last two weeks ' + change(a.value, a.prev) + '</div><div class="rows">' +
-        (s.target ? '<div><span>' + esc(s.target.month) + ' so far</span><b>' + usd(s.target.mtd) + ' of ' + usd(s.target.target) + '</b></div>' : '') +
-        (s.invoiced ? '<div><span>Fully invoiced, two weeks</span><b>' + usd(s.invoiced.value) + '</b></div>' : '') +
-        (s.quotes ? '<div><span>Jobs quoted, two weeks</span><b>' + int(s.quotes.value) + '</b></div>' : '') +
-        '</div><div class="go">Open sales →</div></a>';
+      var cmp = [];
+      if (a.ly != null) cmp.push({ label: 'Last year', full: 'Same two weeks last year', v: a.ly, txt: usdC(a.ly), color: SOFT.sales });
+      if (a.prev != null) cmp.push({ label: 'Before', full: s.prev ? 'Previous two weeks · ' + s.prev : 'Previous two weeks', v: a.prev, txt: usdC(a.prev), color: SOFT.sales });
+      cmp.push({ label: 'Now', full: s.cur ? 'Last two weeks · ' + s.cur : 'Last two weeks', v: a.value, txt: usdC(a.value), color: HUE.sales });
+      out += tileOpen('sales') + head('sales', 'Sales', 'S', esc(s.cur)) +
+        '<div class="big">' + usd(a.value) + '</div><div class="cap">Approved SO total, last two weeks ' + change(a.value, a.prev) + '</div>' +
+        (cmp.length > 1 ? '<div class="blk cc-wrap">' + colChart(cmp, { h: 110 }) + '</div>' : '');
+      var t = s.target;
+      if (t && t.target) {
+        var stc = t.status === 'ahead' ? ['good', '▲ Ahead'] : t.status === 'on' ? ['good', '✓ On pace'] : ['warn', '⚠ Behind pace'];
+        out += '<div class="blk"><div class="ch-h"><span>' + esc(t.month) + ' so far · <b>' + usdC(t.mtd) + '</b> of ' + usdC(t.target) + '</span><span class="st ' + stc[0] + '">' + stc[1] + '</span></div>' +
+          meterBar(t.mtd / t.target, HUE.sales, WASH.sales, t.projected != null ? { at: t.projected / t.target, name: 'Projected for ' + t.month, tip: usd(t.projected) } : null) +
+          (t.projected != null ? '<div class="ch-h" style="margin:8px 0 0"><span>Dashed line: on pace for ' + usdC(t.projected) + '</span></div>' : '') + '</div>';
+      }
+      out += '<div class="duo">' + (s.invoiced ? '<span>Fully invoiced<b>' + usdC(s.invoiced.value) + '</b></span>' : '') + (s.quotes ? '<span>Jobs quoted<b>' + int(s.quotes.value) + '</b></span>' : '') + '</div></a>';
     }
-    // Pre-inspections
+
+    // Pre-inspections: where every visited customer ended up
     var p = D.pi, pm = null;
     if (!p) out += loadingCard('Pre-inspections');
     else if (p.error) out += '<div class="card">' + errCard('Pre-inspections', p.error) + '</div>';
     else {
       pm = piBuild(p.pre, p, new Date()); var pk = pm.kpi;
-      out += '<a class="card tile" href="' + esc(link('pre')) + '" target="_top"><div class="t">Pre-inspections <span>' + int(pk.preinspects) + ' customers</span></div>' +
-        '<div class="big">' + pct(pk.conversion) + '</div><div class="cap">of customers visited went on to buy</div><div class="rows">' +
-        '<div><span>Won</span><b>' + usd(pk.wonAmt) + ' · ' + int(pk.won) + ' sales</b></div>' +
-        '<div><span>Open quotes</span><b>' + usd(pk.openQuotes) + '</b></div>' +
-        '<div><span>Visit to installed</span><b>' + (pk.medVisitToInstall == null ? '—' : Math.round(pk.medVisitToInstall) + ' days') + '</b></div>' +
-        '</div><div class="go">Open pre-inspections →</div></a>';
+      out += tileOpen('pre') + head('pre', 'Pre-inspections', 'P', int(pk.preinspects) + ' customers') +
+        '<div class="big">' + pct(pk.conversion) + '</div><div class="cap">of customers visited went on to buy</div>' +
+        '<div class="blk">' + tallSeg(pm.stages.map(function (x) { return { name: x.stage, v: x.n, color: STAGE_C[stageOf(x.stage)[1]], txt: int(x.n), tip: int(x.n) + ' customers · ' + pct(x.n / (pk.preinspects || 1)) }; }), { fit: 0.1 }) + '</div>' +
+        '<div class="blk">' + hbars([
+          { label: 'Won', v: pk.wonAmt, txt: usdC(pk.wonAmt), color: STAGE_C.won, tip: usd(pk.wonAmt) + ' · ' + plural(pk.won, 'sale') },
+          { label: 'Open quotes', v: pk.openQuotes, txt: usdC(pk.openQuotes), color: STAGE_C.open, tip: usd(pk.openQuotes) + ' quoted, not yet approved' }
+        ], { room: 56 }) + '</div>' +
+        '<div class="duo"><span>Visit to installed<b>' + (pk.medVisitToInstall == null ? '—' : Math.round(pk.medVisitToInstall) + ' days') + '</b></span><span>Average sale<b>' + usdC(pk.avgSale) + '</b></span></div></a>';
     }
-    // Open balances
+
+    // Open balances: how old what we are owed is
     var o = D.ob, om = null;
     if (!o) out += loadingCard('Open balances');
     else if (o.error) out += '<div class="card">' + errCard('Open balances', o.error) + '</div>';
     else {
       om = obModel(o);
-      out += '<a class="card tile" href="' + esc(link('balances')) + '" target="_top"><div class="t">Open balances <span>as of ' + esc(nice(om.asOf, false)) + '</span></div>' +
-        '<div class="big">' + usd(om.owed) + '</div><div class="cap">owed to us on ' + int(om.owedN) + ' invoices' + (om.staleDays > 7 ? ' <span class="chip warn">' + om.staleDays + ' days old</span>' : '') + '</div><div class="rows">' +
-        '<div><span>Over 90 days</span><b>' + usd(om.over90) + '</b></div>' +
-        '<div><span>Deposits held</span><b>' + usd(-om.credit) + '</b></div>' +
-        '<div><span>Customers with a balance</span><b>' + int(om.cust.length) + '</b></div>' +
-        '</div><div class="go">Open balances →</div></a>';
+      out += tileOpen('balances') + head('balances', 'Open balances', 'B', 'as of ' + esc(nice(om.asOf, false))) +
+        '<div class="big">' + usd(om.owed) + '</div><div class="cap">owed to us on ' + int(om.owedN) + ' invoices' + (om.staleDays > 1 ? ' <span class="st warn">⚠ ' + om.staleDays + ' days old</span>' : '') + '</div>' +
+        '<div class="blk cc-wrap">' + colChart(om.bands.map(function (b, i) {
+          return { label: ['0–30', '31–60', '61–90', '91–180', '180+'][i], full: b.label + ' · ' + plural(b.n, 'invoice'), v: b.usd, txt: usdC(b.usd), color: AGE_C[i], tip: usd(b.usd) + ' · ' + pct(om.owed ? b.usd / om.owed : 0) };
+        }), { h: 110 }) + '</div>' +
+        '<div class="ch-h" style="margin:10px 0 0;justify-content:flex-start"><span>Days since the invoice date</span></div>' +
+        '<div class="duo"><span>Over 90 days<b>' + usdC(om.over90) + '</b></span><span>Deposits held<b>' + usdC(-om.credit) + '</b></span></div></a>';
     }
     out += '</div>';
 
-    // Needs attention
+    // Needs attention: the money waiting on a call or a decision, biggest first
     var todo = [];
-    if (s && !s.error && s.chase) todo.push(['sales', '#e8f0fb', 'var(--open)', 'S', 'Sales orders to follow up', int(s.chase.n) + ' orders waiting on a next step', usd(s.chase.usd)]);
-    if (pm && pm.kpi.stalledCount) todo.push(['pre', 'var(--warn-bg)', 'var(--warn)', 'P', 'Stalled pre-inspection quotes', int(pm.kpi.stalledCount) + ' customers quoted, no approval ' + p.rules.stallDays + '+ days after the visit', usd(pm.kpi.stalled)]);
-    if (om && om.over90N) todo.push(['balances', 'var(--bad-bg)', 'var(--bad)', 'B', 'Invoices over 90 days', int(om.over90N) + ' invoices still open', usd(om.over90)]);
+    if (s && !s.error && s.chase) todo.push({ k: 'sales', L: 'S', label: 'Sales orders to follow up', sub: int(s.chase.n) + ' orders waiting on a next step', v: s.chase.usd });
+    if (pm && pm.kpi.stalledCount) todo.push({ k: 'pre', L: 'P', label: 'Stalled pre-inspection quotes', sub: int(pm.kpi.stalledCount) + ' customers, no approval ' + p.rules.stallDays + '+ days after the visit', v: pm.kpi.stalled });
+    if (om && om.over90N) todo.push({ k: 'balances', L: 'B', label: 'Invoices over 90 days', sub: int(om.over90N) + ' invoices still open', v: om.over90 });
+    todo.sort(function (x, y) { return y.v - x.v; });
     if (todo.length) {
-      out += '<section class="sec"><div class="sec-h"><div><h2>Needs attention</h2><p>Where a call or a decision moves money this week.</p></div></div><div class="card tight todo">' +
+      var mx = Math.max.apply(null, todo.map(function (t) { return t.v; }));
+      out += '<section class="sec"><div class="sec-h"><div><h2>Needs attention</h2><p>Where a call or a decision moves money this week, biggest first.</p></div></div><div class="card att"><div class="hb">' +
         todo.map(function (t) {
-          return '<a href="' + esc(link(t[0])) + '" target="_top"><span class="ic" style="background:' + t[1] + ';color:' + t[2] + '">' + t[3] + '</span><span><span class="tt">' + esc(t[4]) + '</span><span class="ss" style="display:block">' + esc(t[5]) + '</span></span><span class="vv">' + t[6] + '</span></a>';
-        }).join('') + '</div></section>';
+          return '<a class="hb-r" href="' + esc(link(t.k)) + '" target="_top"><div class="hb-l"><i class="ic2" style="background:' + HUE[t.k] + '">' + t.L + '</i><div><span>' + esc(t.label) + '</span><small>' + esc(t.sub) + '</small></div></div>' +
+            '<div class="hb-t"><i style="width:calc((100% - 72px) * ' + (t.v / mx).toFixed(4) + ');background:' + HUE[t.k] + '"' + tipA(usd(t.v), t.label) + '></i><span class="hb-v">' + usdC(t.v) + '</span></div></a>';
+        }).join('') + '</div></div></section>';
     }
-    out += '<p class="foot">' + (s && !s.error ? 'Sales numbers updated ' + esc(s.updated) + '. ' : '') + (pm ? 'Pre-inspections fetched from Striven ' + esc(p.fetched) + '. ' : '') + (om ? 'Open balances as of ' + esc(nice(om.asOf)) + '.' : '') + '</p>';
-    $app.innerHTML = out;
+    out += '<p class="foot">' + (s && !s.error ? 'Sales numbers updated ' + esc(s.updated) + '. ' : '') + (pm ? 'Pre-inspections fetched from Striven ' + esc(p.fetched) + '. ' : '') +
+      (om ? (o.src === 'striven' ? 'Open balances fetched from Striven ' + esc(obFetchedText(o)) + '.' : 'Open balances as of ' + esc(nice(om.asOf)) + '.') : '') + '</p>';
+    $app.innerHTML = out.replace(/ tabindex="0"/g, '');
+  }
+  function obFetchedText(o) {
+    var f = o.fetched || ''; var m = f.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/);
+    if (!m) return nice(day(f));
+    var hh = +m[2]; return nice(m[1], false) + ', ' + (hh % 12 || 12) + ':' + m[3] + (hh < 12 ? ' am' : ' pm');
   }
 
   // =====================================================================
@@ -503,19 +643,18 @@ var D = __PORTAL_DATA__;
       };
 
       out += '<div class="grid g4 keep2">' +
-        kpi('Conversion', pct(k.conversion), (k.matureConv === null ? 'All visits are under ' + R.stallDays + ' days old' : pct(k.matureConv) + ' of customers visited ' + R.stallDays + '+ days ago') + '<br>' + vs(k.conversion, ck && ck.conversion, 'pct')) +
+        kpi('Conversion', pct(k.conversion) + meterBar(k.conversion, HUE.pre, WASH.pre), (k.matureConv === null ? 'All visits are under ' + R.stallDays + ' days old' : pct(k.matureConv) + ' of customers visited ' + R.stallDays + '+ days ago') + '<br>' + vs(k.conversion, ck && ck.conversion, 'pct')) +
         kpi('Won', usd(k.wonAmt), (k.won ? plural(k.won, 'fireplace sale') + ' · ' + usd(k.avgSale) + ' average' : 'No fireplace sales yet') + '<br>' + vs(k.wonAmt, ck && ck.wonAmt, 'money')) +
         kpi('Open quotes', usd(k.openQuotes), 'Expected ≈ ' + usd(k.expected) + ' · ' + usd(k.stalled) + ' stalled') +
         kpi('Visit to installed', k.medVisitToInstall == null ? '—' : Math.round(k.medVisitToInstall) + ' days', 'Median · approved in ' + (k.medApprove == null ? '—' : Math.round(k.medApprove)) + ' days') + '</div>';
 
       // Outcomes
       var shown = M.stages.filter(function (x) { return x.n; });
-      out += '<section class="sec"><div class="sec-h"><div><h2>Where every customer ended up</h2><p>Each customer counts once, from their first visit in the period.</p></div></div><div class="card">' +
-        '<div class="stack">' + shown.map(function (x) { return '<i style="flex:' + x.n + ' 1 0;background:var(--' + stageOf(x.stage)[1] + ')" title="' + esc(x.stage) + ': ' + x.n + '"></i>'; }).join('') + '</div>' +
-        '<div class="legend">' + shown.map(function (x) {
-          return '<div data-stage="' + esc(x.stage) + '" style="cursor:pointer"><span class="dot" style="background:var(--' + stageOf(x.stage)[1] + ')"></span>' + esc(x.stage) + '<b>' + int(x.n) + ' <small>' + pct(x.n / k.preinspects) + '</small></b><small>' +
-            (x.amt ? usd(x.amt) + (x.stage === 'Won' ? ' sold' : ' quoted') : '&nbsp;') + '</small></div>';
-        }).join('') + '</div></div></section>';
+      out += '<section class="sec"><div class="sec-h"><div><h2>Where every customer ended up</h2><p>Each customer counts once, from their first visit in the period. Tap a stage to list its customers.</p></div></div><div class="grid g2">' +
+        '<div class="card"><div class="ch-h"><span>Customers</span><b>' + int(k.preinspects) + '</b></div>' +
+        tallSeg(shown.map(function (x) { return { name: x.stage, v: x.n, color: STAGE_C[stageOf(x.stage)[1]], txt: int(x.n), tip: int(x.n) + ' customers · ' + pct(x.n / k.preinspects), attrs: ' data-stage="' + esc(x.stage) + '" style="cursor:pointer"' }; })) + '</div>' +
+        '<div class="card"><div class="ch-h"><span>Dollars by stage</span><span>won = sold · others = quoted</span></div>' +
+        hbars(shown.filter(function (x) { return x.amt; }).map(function (x) { return { label: x.stage, v: x.amt, txt: usdC(x.amt), color: STAGE_C[stageOf(x.stage)[1]], tip: usd(x.amt) + ' · ' + plural(x.n, 'customer'), attrs: ' data-stage="' + esc(x.stage) + '" style="cursor:pointer"' }; })) + '</div></div></section>';
 
       // Stalled quotes to follow up
       var stalled = M.customers.filter(function (c) { return c.stage === 'Stalled quote'; }).sort(function (a, b) { return b.est - a.est; }).slice(0, 10);
@@ -533,12 +672,16 @@ var D = __PORTAL_DATA__;
       rows.sort(function (a, b) { var x = a[key], y = b[key]; return key === 'rep' ? dir * String(x).localeCompare(String(y)) : dir * ((x || 0) - (y || 0)); });
       var th = function (kk, label, cls) { return '<th class="' + (cls || '') + '" data-sort="' + kk + '">' + label + (key === kk ? '<span class="ar">' + (dir < 0 ? '▼' : '▲') + '</span>' : '') + '</th>'; };
       var anyLost = k.lostCount > 0;
+      var repC = M.reps.filter(function (r) { return r.n; }).slice().sort(function (a, b) { return b.wonAmt - a.wonAmt; }).slice(0, 10);
+      out += '<section class="sec"><div class="sec-h"><div><h2>Sales reps at a glance</h2><p>Top ' + repC.length + ' by dollars won. Tap a rep to see only their customers.</p></div></div><div class="grid g2">' +
+        '<div class="card"><div class="ch-h"><span>Won $</span></div>' + hbars(repC.map(function (r) { return { label: r.rep, v: r.wonAmt, txt: usdC(r.wonAmt), color: HUE.pre, tip: usd(r.wonAmt) + ' · ' + plural(r.won, 'sale'), attrs: ' data-rep="' + esc(r.rep) + '" style="cursor:pointer"' }; })) + '</div>' +
+        '<div class="card"><div class="ch-h"><span>Conversion</span><span>won ÷ customers</span></div>' + hbars(repC.map(function (r) { return { label: r.rep, v: r.conv, txt: pct(r.conv), color: HUE.pre, tip: int(r.won) + ' of ' + plural(r.n, 'customer'), attrs: ' data-rep="' + esc(r.rep) + '" style="cursor:pointer"' }; }), { max: 1, room: 44 }) + '</div></div></section>';
       out += '<section class="sec"><div class="sec-h"><div><h2>By sales rep</h2><p>' + (st.rep ? 'Showing ' + esc(st.rep) + '. <a href="#" id="clear-rep">Show every rep</a>' : 'Tap a rep to see only their customers.') + '</p></div></div><div class="card tight"><div class="tw"><table><thead><tr>' +
         th('rep', 'Sales rep') + th('n', 'Customers', 'r') + th('won', 'Won', 'r hide-s') + th('conv', 'Conversion', 'r') + '<th class="hide-s" style="width:14%"></th>' + th('wonAmt', 'Won $', 'r') +
         th('open', 'Open quotes', 'r hide-s') + th('stalled', 'Stalled', 'r hide-s') + (anyLost ? th('lost', 'Lost', 'r hide-s') : '') + '</tr></thead><tbody>' +
         rows.map(function (r) {
           return '<tr class="click" data-rep="' + esc(r.rep) + '"><td><b>' + esc(r.rep) + '</b></td><td class="r">' + int(r.n) + '</td><td class="r hide-s">' + int(r.won) + '</td><td class="r">' + pct(r.conv) + '</td>' +
-            '<td class="hide-s"><div class="meter"><i style="width:' + Math.round(100 * r.conv) + '%"></i></div></td><td class="r">' + usd(r.wonAmt) + '</td><td class="r hide-s">' + usd(r.open) + '</td><td class="r hide-s">' + usd(r.stalled) + '</td>' +
+            '<td class="hide-s"><div class="meter" style="background:' + WASH.pre + '"><i style="width:' + Math.round(100 * r.conv) + '%;background:' + HUE.pre + '"></i></div></td><td class="r">' + usd(r.wonAmt) + '</td><td class="r hide-s">' + usd(r.open) + '</td><td class="r hide-s">' + usd(r.stalled) + '</td>' +
             (anyLost ? '<td class="r hide-s">' + usd(r.lost) + '</td>' : '') + '</tr>';
         }).join('') +
         (rows.length > 1 ? '<tr class="tot"><td>Total</td><td class="r">' + int(k.preinspects) + '</td><td class="r hide-s">' + int(k.won) + '</td><td class="r">' + pct(k.conversion) + '</td><td class="hide-s"></td><td class="r">' + usd(k.wonAmt) + '</td><td class="r hide-s">' + usd(k.openQuotes) + '</td><td class="r hide-s">' + usd(k.stalled) + '</td>' + (anyLost ? '<td class="r hide-s">' + usd(k.lost) + '</td>' : '') + '</tr>' : '') +
@@ -546,12 +689,17 @@ var D = __PORTAL_DATA__;
 
       // From visit to installed
       out += '<section class="sec"><div class="sec-h"><div><h2>From visit to installed</h2><p>Median days, for customers who bought after their visit.</p></div></div><div class="grid g2">' +
-        '<div class="card"><div class="steps">' + [['Visit → approved', k.medApprove, k.nApprove], ['Approved → installed', k.medApprToInstall, k.nApprToInstall], ['Visit → installed', k.medVisitToInstall, k.nVisitToInstall]].map(function (x, i) {
-          return '<div class="step' + (i === 2 ? ' total' : '') + '"><span>' + x[0] + '</span><b>' + (x[1] == null ? '—' : Math.round(x[1]) + ' days') + '</b><small>' + int(x[2]) + ' customers</small></div>';
-        }).join('') + '</div></div>' +
-        '<div class="card"><div class="l" style="font-size:14px;color:var(--ink-3);margin-bottom:12px">Won customers, by install</div>' + M.installs.map(function (x) {
+        '<div class="card"><div class="ch-h"><span>Median days, visit to installed</span><b>' + (k.medVisitToInstall == null ? '—' : Math.round(k.medVisitToInstall) + ' days') + '</b></div>' +
+        (k.medApprove != null && k.medApprToInstall != null ? '<div class="tl" role="img" aria-label="Visit to approved ' + Math.round(k.medApprove) + ' days, approved to installed ' + Math.round(k.medApprToInstall) + ' days">' +
+          '<i style="flex:' + Math.max(1, k.medApprove) + ' 1 0;background:' + HUE.pre + '"' + tipA(Math.round(k.medApprove) + ' days', 'Visit → approved · ' + plural(k.nApprove, 'customer')) + '>' + Math.round(k.medApprove) + 'd</i>' +
+          '<i style="flex:' + Math.max(1, k.medApprToInstall) + ' 1 0;background:' + STAGE_C.won + '"' + tipA(Math.round(k.medApprToInstall) + ' days', 'Approved → installed · ' + plural(k.nApprToInstall, 'customer')) + '>' + Math.round(k.medApprToInstall) + 'd</i></div>' +
+          '<div class="lg"><span><i style="background:' + HUE.pre + '"></i>Visit → approved</span><span><i style="background:' + STAGE_C.won + '"></i>Approved → installed</span></div>' : '<p class="vs">Not enough installed jobs yet.</p>') +
+        '<p class="vs" style="margin:14px 0 0">The two medians come from different customers, so they need not add up to the total.</p></div>' +
+        '<div class="card"><div class="ch-h"><span>Won customers, by install</span><b>' + int(k.won) + '</b></div>' +
+        tallSeg(M.installs.map(function (x, i) { return { name: x.status, v: x.n, color: ['#008a17', '#257de0', '#f2a600', '#c2c2c2'][i], txt: int(x.n), tip: plural(x.n, 'customer') + ' · ' + usd(x.amt) }; })) +
+        '<div style="margin-top:18px">' + M.installs.map(function (x) {
           return '<div class="irow"><span>' + esc(x.status) + '</span><span class="num"><b>' + int(x.n) + '</b> · ' + usd(x.amt) + '</span></div>';
-        }).join('') + '</div></div></section>';
+        }).join('') + '</div></div></div></section>';
 
       // By month of first visit
       var months = {};
@@ -628,7 +776,7 @@ var D = __PORTAL_DATA__;
       on('#f-end', 'change', function (el) { st.end = el.value; render(); });
       on('#f-rep', 'change', function (el) { st.rep = el.value; st.open = null; render(); });
       on('#clear-rep', 'click', function (el, e) { e.preventDefault(); st.rep = ''; render(); });
-      on('tr[data-rep]', 'click', function (el) { st.rep = el.getAttribute('data-rep'); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+      on('[data-rep]', 'click', function (el) { st.rep = el.getAttribute('data-rep'); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
       on('th[data-sort]', 'click', function (el) { var kk = el.getAttribute('data-sort'); st.sort = st.sort[0] === kk ? [kk, -st.sort[1]] : [kk, kk === 'rep' ? 1 : -1]; render(); });
       on('[data-stage]', 'click', function (el) { st.stage = el.getAttribute('data-stage'); st.all = false; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
       on('#f-stage button', 'click', function (el) { st.stage = el.getAttribute('data-v'); st.all = false; render(); });
@@ -655,19 +803,26 @@ var D = __PORTAL_DATA__;
       var out = '<div class="head"><div><p class="eyebrow">Open balances</p><h1>' + usd(M.owed) + ' is owed to us.</h1>' +
         '<p class="lede">' + int(M.owedN) + ' open invoices across ' + int(M.cust.filter(function (c) { return c.owed > 0; }).length) + ' customers, as of ' + esc(nice(M.asOf)) + '. ' +
         (M.over90 ? usd(M.over90) + ' of it is more than 90 days old.' : '') + '</p></div></div>';
-      if (M.staleDays > 7) out += '<div class="note"><span>⚠︎</span><span><b>This report is ' + M.staleDays + ' days old.</b> Striven’s open balance report was last copied into the Hub on ' + esc(nice(M.asOf)) + '. Its automatic refresh is switched off in the Hub’s OPEN_BALANCE_CONTROL tab. Payments since then are not shown here.</span></div>';
+      if (o.src !== 'striven' && M.staleDays > 1) out += '<div class="note"><span>⚠︎</span><span><b>This is the Hub’s copy from ' + esc(nice(M.asOf)) + ' (' + M.staleDays + ' days old).</b> Striven’s open balance report could not be read just now' + (o.liveError ? ' (' + esc(String(o.liveError).replace(/\.$/, '')) + ')' : '') + '. It is tried again every 30 minutes; payments since ' + esc(nice(M.asOf, false)) + ' are not shown until then.</span></div>';
       out += '<div class="grid g4 keep2">' +
         kpi('Owed to us', usd(M.owed), int(M.owedN) + ' open invoices') +
-        kpi('Over 90 days', usd(M.over90), int(M.over90N) + ' invoices · ' + pct(M.owed ? M.over90 / M.owed : 0) + ' of what is owed') +
+        kpi('Over 90 days', usd(M.over90) + meterBar(M.owed ? M.over90 / M.owed : 0, AGE_C[3], WASH.balances), int(M.over90N) + ' invoices · ' + pct(M.owed ? M.over90 / M.owed : 0) + ' of what is owed') +
         kpi('Average age', M.avgAge == null ? '—' : int(M.avgAge) + ' days', 'Of what is owed, weighted by amount') +
         kpi('Deposits held', usd(-M.credit), int(M.creditN) + ' deposits and payments not yet applied to an invoice') + '</div>';
 
       // Ageing
       out += '<section class="sec"><div class="sec-h"><div><h2>How old the balances are</h2><p>Open invoices by days since the invoice date. Tap a band to list its customers.</p></div></div><div class="card">' +
-        '<div class="stack" style="height:18px">' + M.bands.map(function (b, i) { return b.usd > 0 ? '<i style="flex:' + b.usd + ' 1 0;background:' + BAND_C[i] + '" title="' + esc(b.label) + ': ' + usd(b.usd) + '"></i>' : ''; }).join('') + '</div>' +
+        '<div class="cc-wrap">' + colChart(M.bands.map(function (b, i) {
+          return { label: b.label, v: b.usd, txt: usdC(b.usd), color: AGE_C[i], tip: usd(b.usd) + ' · ' + plural(b.n, 'invoice'), ring: st.band === i ? '#1d1d1f' : '', attrs: ' data-band="' + i + '" style="cursor:pointer"' };
+        }), { h: 200 }) + '</div>' +
         '<div class="legend">' + M.bands.map(function (b, i) {
-          return '<div data-band="' + i + '" style="cursor:pointer;' + (st.band === i ? 'outline:2px solid var(--ink);outline-offset:6px;border-radius:6px' : '') + '"><span class="dot" style="background:' + BAND_C[i] + '"></span>' + esc(b.label) + '<b>' + usd(b.usd) + '</b><small>' + int(b.n) + ' invoices · ' + pct(M.owed ? b.usd / M.owed : 0) + '</small></div>';
+          return '<div data-band="' + i + '" style="cursor:pointer;' + (st.band === i ? 'outline:2px solid var(--ink);outline-offset:6px;border-radius:6px' : '') + '"><span class="dot" style="background:' + AGE_C[i] + '"></span>' + esc(b.label) + '<b>' + usd(b.usd) + '</b><small>' + int(b.n) + ' invoices · ' + pct(M.owed ? b.usd / M.owed : 0) + '</small></div>';
         }).join('') + '</div></div></section>';
+
+      var top = M.cust.filter(function (c) { return c.owed > 0; }).sort(function (a, b) { return b.owed - a.owed; }).slice(0, 10);
+      if (top.length) out += '<section class="sec"><div class="sec-h"><div><h2>Who owes the most</h2><p>Top ' + top.length + ' customers by what they owe, coloured by their oldest invoice. Tap one for their invoices.</p></div></div><div class="card">' +
+        hbars(top.map(function (c) { var bi = c.oldest == null ? 0 : BANDS.findIndex(function (b) { return c.oldest <= b[0]; }); return { label: c.name, sub: c.oldest == null ? '' : 'oldest ' + int(c.oldest) + ' days', v: c.owed, txt: usdC(c.owed), color: AGE_C[bi], tip: usd(c.owed, true) + (c.credit ? ' · ' + usd(-c.credit) + ' deposits' : ''), attrs: ' data-top="' + esc(c.no) + '" style="cursor:pointer"' }; }), { cls: 'wide' }) +
+        '<div class="lg" style="margin-top:18px">' + BANDS.map(function (b, i) { return '<span><i style="background:' + AGE_C[i] + '"></i>' + esc(b[1]) + '</span>'; }).join('') + '</div></div></section>';
 
       // Customers
       var list = M.cust.filter(function (c) {
@@ -696,13 +851,14 @@ var D = __PORTAL_DATA__;
           return r;
         }).join('') : '<tr><td colspan="5" class="empty">No customers match.</td></tr>') +
         '</tbody></table></div>' + (list.length > lim ? '<button class="more" id="more">Show all ' + int(list.length) + '</button>' : '') + '</div></section>';
-      out += '<p class="foot">From the Hub tab DATA_OPEN_BALANCES (Striven’s open balance report), as of ' + esc(nice(M.asOf)) + '. Ages count to that date. “Entered by” is who keyed the transaction, not its sales rep.</p>';
+      out += '<p class="foot">' + (o.src === 'striven' ? 'Straight from Striven’s open balance report, fetched ' + esc(obFetchedText(o)) + ' (every 30 minutes).' : 'From the Hub tab DATA_OPEN_BALANCES (a copy of Striven’s open balance report), as of ' + esc(nice(M.asOf)) + '.') + ' Ages count to that date. “Entered by” is who keyed the transaction, not its sales rep.</p>';
 
       var y = window.scrollY, qFocus = $app.contains(document.activeElement) && document.activeElement.id === 'f-q';
       $app.innerHTML = out;
       if (!$app.hidden) window.scrollTo(0, y);
       on('#f-view button', 'click', function (el) { st.view = el.getAttribute('data-v'); st.all = false; if (st.view === 'credit') st.band = -1; render(); });
       on('[data-band]', 'click', function (el) { var b = +el.getAttribute('data-band'); st.band = st.band === b ? -1 : b; st.view = 'owe'; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
+      on('[data-top]', 'click', function (el) { st.open = el.getAttribute('data-top'); st.view = 'owe'; st.band = -1; st.q = ''; render(); var r = $app.querySelector('tr[data-c="' + st.open + '"]'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
       on('#clear-band', 'click', function (el, e) { e.preventDefault(); st.band = -1; render(); });
       on('tr[data-c]', 'click', function (el) { var k = el.getAttribute('data-c'); st.open = st.open === k ? null : k; render(); });
       on('#more', 'click', function () { st.all = true; render(); });

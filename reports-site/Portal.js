@@ -9,7 +9,7 @@
  *   Overview         ?page=home (the default)  the headline of each report, and what needs attention
  *   Sales            ?page=sales               the Sales Snapshot page, from the numbers its own project saves in the Hub
  *   Pre-inspections  ?page=pre                 from the Striven reports behind the Pre-inspect Conversion Report
- *   Open balances    ?page=balances            read from the Hub tab DATA_OPEN_BALANCES
+ *   Open balances    ?page=balances            Striven's open balance report (the Hub tab DATA_OPEN_BALANCES if Striven is down)
  *
  * Its own Apps Script project ("Reports"), separate from the Sales Snapshot project, which keeps running as it is.
  * Files: Portal.gs (this file), Portal.html (the site's page) and SalesPage.gs (the Sales Snapshot's page, made by
@@ -18,8 +18,9 @@
  * Read only: nothing here writes to any sheet or runs a sync. It reads what other scripts keep up to date:
  *   Hub BWR_SNAPSHOT        the Sales Snapshot's numbers (rebuilt nightly by the Sales Snapshot project)
  *   Hub BWR_PROFILES        its customer profiles (for the customer lookup on the Sales page)
- *   Hub DATA_OPEN_BALANCES  Striven's open balance report (the Hub's Open Balance module)
- *   Striven reports         pre-inspects, sales orders and install tasks (the Pre-inspect Conversion Report's three)
+ *   Hub DATA_OPEN_BALANCES  a copy of Striven's open balance report: only used when Striven cannot be reached
+ *   Striven reports         pre-inspects, sales orders and install tasks (the Pre-inspect Conversion Report's three),
+ *                           and the open balance report (its URL from the Hub's private tab OPEN_BALANCE_PRIVATE_CONFIG)
  */
 
 const PORTAL = {
@@ -45,7 +46,7 @@ const PORTAL = {
     lostDays: 90,                      // quoted but no approval this long after the visit = lost
   },
   OB_TAB: 'DATA_OPEN_BALANCES',                                // in the Hub
-  CACHE_SECS: 21600,                                           // open balances change once a day at most; portalKeepWarm rereads them
+  CACHE_SECS: 21600,                                           // open balances: portalKeepWarm reads Striven again every 30 minutes
   PAGES: [['home', 'Overview', 'Home'], ['sales', 'Sales', 'Sales'], ['pre', 'Pre-inspections', 'Pre-inspect'], ['balances', 'Open balances', 'Balances']],
   TITLE: 'Classic Fireplace & BBQ Store',
 };
@@ -97,7 +98,7 @@ function portalCached_(kind) {
     const cache = CacheService.getScriptCache();
     if (kind === 'sales') return cache.get('PORTAL_SALES_SUM') || '';
     if (kind === 'pi') return portalCacheGet_(cache, 'PORTAL_PI3');
-    if (kind === 'ob') return portalCacheGet_(cache, 'PORTAL_OB2');
+    if (kind === 'ob') return portalCacheGet_(cache, 'PORTAL_OB3');
   } catch (e) { /* the page will ask for it */ }
   return '';
 }
@@ -345,20 +346,66 @@ function portalCacheGet_(cache, key) {
 }
 
 /* =========================================================================
- * Open balances: the Hub tab DATA_OPEN_BALANCES (refreshed from Striven's open balance report by the Hub)
+ * Open balances: Striven's open balance report, read straight from Striven every 30 minutes (portalKeepWarm), like
+ * the pre-inspections. Its URL holds an access key, so it is never in this file: it comes from this project's Script
+ * Property STRIVEN_OPEN_BALANCE_REPORT_URL if set, otherwise from the Hub's private tab OPEN_BALANCE_PRIVATE_CONFIG
+ * (the same place the Open Balance weekly email reads it). If Striven cannot be reached, the Hub tab
+ * DATA_OPEN_BALANCES is used instead, and the page says how old it is.
  * ========================================================================= */
+const PORTAL_OB = {
+  URL_PROP: 'STRIVEN_OPEN_BALANCE_REPORT_URL',
+  PRIVATE_TAB: 'OPEN_BALANCE_PRIVATE_CONFIG',
+  KEEP: ['Fetched At', 'Customer Number', 'Customer Name', 'Transaction Type', 'Transaction Number', 'Transaction Amount',
+    'Transaction Date', 'Open Balance', 'Created By', 'Transaction Memo'],
+  // Striven's field for each column above ('' = filled in here)
+  FIELDS: ['', 'CustomerNumber', 'CustomerName', 'TransactionType', 'TransactionNumber', 'TransactionAmount',
+    'TransactionDate', 'OpenBalance', 'CreatedBy', 'TransactionMemo'],
+};
+
 function portalOpenBalances_(force) {
-  const cache = CacheService.getScriptCache(), key = 'PORTAL_OB2';
+  const cache = CacheService.getScriptCache(), key = 'PORTAL_OB3';
   const hit = force ? '' : portalCacheGet_(cache, key);
   if (hit) return JSON.parse(hit);
-  const ss = SpreadsheetApp.openById(PORTAL.HUB_ID);
-  const t = portalTable_(ss, PORTAL.OB_TAB, ['Customer Name', 'Open Balance']);
-  const keep = ['Fetched At', 'Customer Number', 'Customer Name', 'Transaction Type', 'Transaction Number', 'Transaction Amount',
-    'Transaction Date', 'Open Balance', 'Created By', 'Transaction Memo'];
-  const idx = keep.map(h => t.h.indexOf(h));
-  const out = { h: keep, r: t.r.map(r => idx.map(i => i < 0 ? '' : r[i])) };
+  let out;
+  try {
+    out = portalOpenBalancesFromStriven_();
+  } catch (e) {
+    console.log('Open balances: Striven not read (' + e.message + '), using the Hub tab ' + PORTAL.OB_TAB);
+    out = portalOpenBalancesFromHub_();
+    out.liveError = String(e.message || e).slice(0, 200);
+  }
   portalCachePut_(cache, key, JSON.stringify(out), PORTAL.CACHE_SECS);
   return out;
+}
+
+function portalOpenBalanceUrl_() {
+  const prop = String(PropertiesService.getScriptProperties().getProperty(PORTAL_OB.URL_PROP) || '').trim();
+  if (prop) return prop;
+  const sh = SpreadsheetApp.openById(PORTAL.HUB_ID).getSheetByName(PORTAL_OB.PRIVATE_TAB);
+  if (sh && sh.getLastRow() >= 2) {
+    const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues();
+    for (const r of rows) if (String(r[0] || '').trim() === PORTAL_OB.URL_PROP) return String(r[1] || '').trim();
+  }
+  return '';
+}
+
+function portalOpenBalancesFromStriven_() {
+  const url = portalOpenBalanceUrl_();
+  if (!url) throw new Error('No open balance report URL (Script Property ' + PORTAL_OB.URL_PROP + ' or the Hub tab ' + PORTAL_OB.PRIVATE_TAB + ').');
+  if (!/^https:\/\/api\.striven\.com\//i.test(url)) throw new Error('The open balance report URL is not a Striven report link.');
+  const data = portalStriven_(url, 'open balance');
+  if (data.length && data[0].OpenBalance === undefined) throw new Error('The Striven report has no OpenBalance field.');
+  const now = Utilities.formatDate(new Date(), PORTAL.TZ, "yyyy-MM-dd'T'HH:mm:ss");
+  return {
+    h: PORTAL_OB.KEEP, src: 'striven', fetched: now,
+    r: data.map(row => PORTAL_OB.FIELDS.map(f => f ? (row[f] == null ? '' : row[f]) : now)),
+  };
+}
+
+function portalOpenBalancesFromHub_() {
+  const t = portalTable_(SpreadsheetApp.openById(PORTAL.HUB_ID), PORTAL.OB_TAB, ['Customer Name', 'Open Balance']);
+  const idx = PORTAL_OB.KEEP.map(h => t.h.indexOf(h));
+  return { h: PORTAL_OB.KEEP, src: 'hub', r: t.r.map(r => idx.map(i => i < 0 ? '' : r[i])) };
 }
 
 /**

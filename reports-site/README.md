@@ -63,3 +63,18 @@ it into the Reports project.
 1. Paste `Portal.js` over the script file `Portal`, and `Portal.html` over the HTML file `Portal`. `SalesPage` is unchanged.
 2. Run `portalSetup` once, so the cache holds the Overview's Sales summary and the open balances as well.
 3. **Deploy → Manage deployments**, edit the web app, choose **Version: New version**, then **Deploy**. The link stays the same.
+
+## 11.3: charts, colour, and open balances straight from Striven
+
+- Each report has its own colour everywhere: Sales blue, Pre-inspections aqua, Open balances orange. The Overview cards
+  are now charts (this fortnight vs before and last year, month-to-date against target with the projected pace, where
+  every visited customer ended up, ageing columns), and Needs attention is a ranked bar chart. Hover any bar for its value.
+- Pre-inspections adds dollars by stage, sales reps at a glance, a visit-to-installed timeline and install status.
+  Open balances adds ageing columns (tap one to filter) and "Who owes the most".
+- Open balances are read straight from Striven's open balance report every 30 minutes by `portalKeepWarm`, like the
+  pre-inspections. The URL holds an access key, so it is never in code: it comes from this project's Script Property
+  `STRIVEN_OPEN_BALANCE_REPORT_URL` if set, otherwise from the Hub's private tab `OPEN_BALANCE_PRIVATE_CONFIG`. If
+  Striven cannot be read, the page falls back to the Hub tab `DATA_OPEN_BALANCES` and says how old it is.
+
+Update: paste Portal.js into Portal.gs and Portal.html into Portal, save, then Deploy → Manage deployments → edit →
+New version → Deploy. Run `portalKeepWarm` once to load the fresh open balances now (no new setup needed).
