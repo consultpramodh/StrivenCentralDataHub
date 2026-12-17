@@ -4,7 +4,7 @@
  * One web app, four pages, one navigation:
  *   Overview         ?page=home (the default)  the headline of each report, and what needs attention
  *   Sales            ?page=sales               the Sales Snapshot (BWR_SalesSnapshot.js), with the site's navigation
- *   Pre-inspections  ?page=pre                 read from the Pre-Inspects spreadsheet (its script rebuilds it)
+ *   Pre-inspections  ?page=pre                 from the Striven reports behind the Pre-inspect Conversion Report
  *   Open balances    ?page=balances            read from the Hub tab DATA_OPEN_BALANCES
  *
  * Files in the Apps Script project: BWR_SalesSnapshot.gs, Portal.gs (this file) and Portal.html (the page).
@@ -12,10 +12,20 @@
  */
 
 const PORTAL = {
-  PI_SHEET_ID: '1zOyFnYPDHbHfDnHObBxR6oeEOBLGxtEQaEswcDziBuE', // Pre-Inspects
-  PI_TABS: { customers: 'Customers', visits: 'Pre-inspections', orders: 'Sales Orders', summary: 'Summary' },
+  PI_PROPS: ['PREINSPECT_URL', 'SALESORDER_URL', 'INSTALL_URL'], // Script Properties: the Striven report URLs
+  PI_CACHE_SECS: 3600,                                         // portalKeepWarm refreshes it every 30 minutes
+  // The Pre-inspect Conversion Report's rules (its CONFIG). Change them here and in that script together.
+  PI_RULES: {
+    striven: 'https://classicfireplace.striven.com',
+    soType: 'Fireplace',               // only this Sales Order Type counts
+    team: { colleen: 'Steve Trevor' }, // merge team members into one rep (lower-case match on name)
+    stallDays: 30,                     // no approval this long after the visit = stalled
+    beforeVisitDays: 60,               // an approval up to this many days before the visit counts as "already sold"
+    quoteLookbackDays: 90,             // quotes created this many days before the visit (or later) count
+    lostDays: 90,                      // quoted but no approval this long after the visit = lost
+  },
   OB_TAB: 'DATA_OPEN_BALANCES',                                // in the Hub (BWR.SHEET_ID)
-  CACHE_SECS: 900,                                             // the two reports change once a day at most
+  CACHE_SECS: 900,                                             // open balances change once a day at most
   PAGES: [['home', 'Overview', 'Home'], ['sales', 'Sales', 'Sales'], ['pre', 'Pre-inspections', 'Pre-inspect'], ['balances', 'Open balances', 'Balances']],
   TITLE: 'Classic Fireplace & BBQ Store',
 };
@@ -96,30 +106,93 @@ function portalSalesSummary_() {
 }
 
 /* =========================================================================
- * Pre-inspections: the Pre-Inspects spreadsheet's Customers, Pre-inspections (visits) and Sales Orders tabs
+ * Pre-inspections: straight from the three Striven reports the Pre-inspect Conversion Report script uses.
+ * The server only fetches and trims; the page runs the same rules as that script's buildModel (see Portal.html),
+ * so the period and sales rep filters answer instantly. The report URLs hold access keys: they live only in
+ * Script Properties (PREINSPECT_URL, SALESORDER_URL, INSTALL_URL), never in this file.
  * ========================================================================= */
-function portalPreInspections_() {
-  const cache = CacheService.getScriptCache(), key = 'PORTAL_PI';
-  const hit = cache.get(key);
-  if (hit) return JSON.parse(hit);
-  const ss = SpreadsheetApp.openById(PORTAL.PI_SHEET_ID);
-  const out = {
-    customers: portalTable_(ss, PORTAL.PI_TABS.customers, ['Customer', 'Stage']),
-    visits: portalTable_(ss, PORTAL.PI_TABS.visits, ['Task #', 'Pre-inspect date']),
-    orders: portalTable_(ss, PORTAL.PI_TABS.orders, ['SO #', 'Amount']),
-    period: '', updated: '',
-  };
-  const sum = ss.getSheetByName(PORTAL.PI_TABS.summary);
-  if (sum) {
-    const v = sum.getRange(1, 1, 8, 14).getDisplayValues();
-    v.forEach(r => r.forEach(c => {
-      c = String(c).trim();
-      if (!out.period && /visits .* – /.test(c)) out.period = c;
-      if (!out.updated && /Updated/.test(c)) out.updated = c.replace(/^[^A-Za-z]*/, '');
-    }));
+function portalPreInspections_(force) {
+  const cache = CacheService.getScriptCache(), key = 'PORTAL_PI3';
+  if (!force) {
+    const hit = portalCacheGet_(cache, key);
+    if (hit) return JSON.parse(hit);
   }
-  try { cache.put(key, JSON.stringify(out), PORTAL.CACHE_SECS); } catch (e) { /* too big to cache: read again next time */ }
+  const out = portalFetchPreInspections_();
+  portalCachePut_(cache, key, JSON.stringify(out), PORTAL.PI_CACHE_SECS);
   return out;
+}
+
+/** Every 30 minutes (installed by portalSetup): fetches the reports so no visitor waits the ~10 seconds it takes. */
+function portalKeepWarm() {
+  const t = Date.now();
+  const d = portalPreInspections_(true);
+  console.log('portalKeepWarm: ' + d.pre.length + ' visits, ' + d.sos.length + ' orders, ' + d.inst.length + ' install tasks in ' + (Date.now() - t) + ' ms');
+}
+
+/** Run once from the editor after adding the three Script Properties. */
+function portalSetup() {
+  const props = PropertiesService.getScriptProperties();
+  const missing = PORTAL.PI_PROPS.filter(k => !String(props.getProperty(k) || '').trim());
+  if (missing.length) throw new Error('Add these Script Properties first (Project Settings → Script properties): ' + missing.join(', '));
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'portalKeepWarm').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('portalKeepWarm').timeBased().everyMinutes(30).create();
+  portalKeepWarm();
+}
+
+function portalFetchPreInspections_() {
+  const props = PropertiesService.getScriptProperties();
+  const url = k => {
+    const v = String(props.getProperty(k) || '').trim();
+    if (!v) throw new Error('Script Property ' + k + ' is missing. Add the Striven report URL, then run portalSetup.');
+    return v;
+  };
+  const pre = portalStriven_(url('PREINSPECT_URL'), 'pre-inspect');
+  const allSos = portalStriven_(url('SALESORDER_URL'), 'sales order');
+  const allInst = portalStriven_(url('INSTALL_URL'), 'install task');
+  // Keep only what the rules can use: the pre-inspected customers' Fireplace orders, and the install tasks of those orders.
+  const custKey = r => String(r.CustomerCustomerId || r.CustomerNumber || '');
+  const custs = {}; pre.forEach(p => { custs[custKey(p)] = 1; });
+  const pick = (o, f) => { const r = {}; f.forEach(k => { if (o[k] !== undefined && o[k] !== null && o[k] !== '') r[k] = o[k]; }); return r; };
+  const sos = allSos.filter(o => o.Type === PORTAL.PI_RULES.soType && custs[custKey(o)])
+    .map(o => pick(o, ['SalesRep', 'SalesOrderId', 'OrderDate', 'SONumber', 'SOName', 'ApprovedOn', 'SOStatus', 'CustomerNumber', 'CustomerCustomerId', 'SOTotal']));
+  const soNums = {}; sos.forEach(o => { soNums[String(o.SONumber)] = 1; });
+  const inst = allInst.filter(x => soNums[String(x.SalesOrderNumber)] ||
+      (String(x.TaskName || '').match(/SO\s*#?\s*(\d{4,})/gi) || []).some(m => soNums[m.replace(/\D/g, '')]))
+    .map(x => pick(x, ['TaskNumber', 'SalesOrderNumber', 'TaskName', 'TaskStatus', 'CompletionDate', 'StartDate', 'DueDate']));
+  const reps = {}; allSos.forEach(o => { if (o.SalesRep) reps[o.SalesRep] = 1; });
+  return {
+    pre: pre.map(p => pick(p, ['Number', 'StartDate', 'AssignedTo', 'Status', 'RequestedBy', 'CustomerCustomerId', 'CustomerName', 'CustomerNumber'])),
+    sos: sos, inst: inst, reps: Object.keys(reps), rules: PORTAL.PI_RULES,
+    fetched: Utilities.formatDate(new Date(), BWR.TZ, "MMM d, h:mm a"),
+  };
+}
+
+/** All pages of one Striven report. The error never includes the URL (it holds the access key). */
+function portalStriven_(first, what) {
+  let rows = [], next = first, guard = 0;
+  while (next && guard++ < 50) {
+    const res = UrlFetchApp.fetch(next, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) throw new Error('The Striven ' + what + ' report did not answer (HTTP ' + res.getResponseCode() + ').');
+    const j = JSON.parse(res.getContentText());
+    rows = rows.concat(j.data || []);
+    next = j.nextPage;
+  }
+  return rows;
+}
+
+/** A long string in the script cache, in 90 KB pieces (one cache entry holds at most 100 KB). */
+function portalCachePut_(cache, key, str, secs) {
+  const parts = {}; let n = 0;
+  for (let i = 0; i < str.length; i += 90000) parts[key + '_' + (n++)] = str.slice(i, i + 90000);
+  parts[key + '_N'] = String(n);
+  try { cache.putAll(parts, secs); } catch (e) { console.log('portalCachePut_: ' + e.message); }
+}
+function portalCacheGet_(cache, key) {
+  const n = Number(cache.get(key + '_N') || 0);
+  if (!n) return '';
+  const keys = []; for (let i = 0; i < n; i++) keys.push(key + '_' + i);
+  const got = cache.getAll(keys);
+  return keys.every(k => got[k] != null) ? keys.map(k => got[k]).join('') : '';
 }
 
 /* =========================================================================
