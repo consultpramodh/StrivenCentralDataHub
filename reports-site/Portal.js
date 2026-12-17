@@ -68,7 +68,7 @@ function doGet(e) {
   const json = ('{' + Object.keys(parts).map(k => JSON.stringify(k) + ':' + parts[k]).join(',') + '}').replace(/</g, '\\u003c');
   const html = HtmlService.createHtmlOutputFromFile('Portal').getContent()
     .replace('__PORTAL_DATA__', () => json)
-    .replace('<!--NAV-->', () => portalNav_(page, urls));
+    .replace('<div id="pn-slot">__PORTAL_NAV__</div>', () => portalNav_(page, urls));   // a text marker: Apps Script drops HTML comments from files
   const name = PORTAL.PAGES.filter(x => x[0] === page)[0][1];
   return HtmlService.createHtmlOutput(html)
     .setTitle(name + ' | ' + PORTAL.TITLE)
