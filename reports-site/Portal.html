@@ -131,6 +131,23 @@
   .irow { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 15px; } .irow:first-of-type { border-top: 0; }
   .foot p { margin: 0 0 8px; max-width: 110ch; } .foot b { color: var(--ink-3); }
 
+  /* Loading: a quiet placeholder while a report arrives */
+  .sk { background: linear-gradient(90deg, #eeeef1 0%, #f7f7f9 50%, #eeeef1 100%); background-size: 200% 100%; animation: sk 1.4s ease-in-out infinite; border-radius: 10px; }
+  @keyframes sk { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+  .sk-h { height: 52px; width: min(620px, 90%); margin-bottom: 14px; } .sk-l { height: 20px; width: min(420px, 70%); }
+  .sk-card { height: 230px; border-radius: var(--r); } .sk-row { height: 120px; border-radius: var(--r); margin-top: 16px; }
+  .loading-note { color: var(--ink-3); font-size: 14px; margin: 18px 0 0; }
+  @media (prefers-reduced-motion: reduce) { .sk { animation: none; } }
+  /* Pages: one container each, kept between visits so filters and scroll stay put */
+  .pg[hidden] { display: none !important; }
+  /* Sales: the Sales Snapshot page in a frame under the menu, which scrolls on its own */
+  #pg-sales { position: fixed; left: 0; right: 0; bottom: 0; top: 52px; background: #0f1417; }
+  #pg-sales iframe { display: block; width: 100%; height: 100%; border: 0; }
+  #pg-sales .sales-msg { max-width: 720px; margin: 48px auto; padding: 0 24px; color: #c9d3d8; font-size: 15px; }
+  #pg-sales .sales-msg.err { color: #ffb4a8; }
+  body.on-sales { overflow: hidden; }
+  body.meet #pg-sales { top: 0 !important; }
+
   @media (max-width: 1080px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g3 { grid-template-columns: minmax(0, 1fr); } .tile { min-height: 0; } }
   @media (max-width: 720px) {
     .wrap { padding-left: 16px; padding-right: 16px; } main.wrap { padding-top: 32px; padding-bottom: 72px; }
@@ -147,12 +164,16 @@
 </head>
 <body>
 <!--NAV-->
-<main class="wrap" id="app"></main>
+<main class="wrap pg" id="pg-home" hidden></main>
+<main class="wrap pg" id="pg-pre" hidden></main>
+<main class="wrap pg" id="pg-balances" hidden></main>
+<div class="pg" id="pg-sales" hidden></div>
 <script>
 var D = __PORTAL_DATA__;
 (function () {
   'use strict';
-  var $app = document.getElementById('app');
+  var ROOT = { home: document.getElementById('pg-home'), pre: document.getElementById('pg-pre'), balances: document.getElementById('pg-balances') };
+  var STATE = {};   // each page's filters, kept when its data is refreshed or the page is left and opened again
 
   // ---------- formatting
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
@@ -188,7 +209,9 @@ var D = __PORTAL_DATA__;
     return '<span class="chip ' + (up ? 'up' : 'down') + '">' + (up ? '▲ ' : '▼ ') + Math.abs(Math.round(c * 100)) + '%</span>';
   }
   function rows(t) { if (!t || !t.h) return []; return t.r.map(function (r) { var o = {}; t.h.forEach(function (h, i) { o[h] = r[i] === undefined ? '' : r[i]; }); return o; }); }
-  function on(sel, ev, fn) { Array.prototype.forEach.call($app.querySelectorAll(sel), function (el) { el.addEventListener(ev, function (e) { fn(el, e); }); }); }
+  function onIn(root, sel, ev, fn) { Array.prototype.forEach.call(root.querySelectorAll(sel), function (el) { el.addEventListener(ev, function (e) { fn(el, e); }); }); }
+  function loadingCard(what) { return '<div class="card"><div class="t" style="font-weight:600">' + esc(what) + '</div><div class="sk sk-l" style="margin-top:18px;height:44px;width:60%"></div><div class="sk sk-l" style="margin-top:14px"></div><div class="sk sk-l" style="margin-top:10px;width:50%"></div></div>'; }
+  function loadingPage(eyebrow) { return '<div class="head"><div style="width:100%"><p class="eyebrow">' + esc(eyebrow) + '</p><div class="sk sk-h"></div><div class="sk sk-l"></div><p class="loading-note">Loading the latest numbers…</p></div></div><div class="grid g3"><div class="sk sk-card"></div><div class="sk sk-card"></div><div class="sk sk-card"></div></div><div class="sk sk-row"></div>'; }
   function seg(id, opts, cur) { return '<div class="seg" role="group" id="' + id + '">' + opts.map(function (o) { return '<button data-v="' + esc(o[0]) + '" aria-pressed="' + (o[0] === cur) + '">' + esc(o[1]) + '</button>'; }).join('') + '</div>'; }
   function errCard(what, e) { return '<div class="err"><b>' + esc(what) + ' could not be loaded.</b> ' + esc(e) + '</div>'; }
   function link(page) { return (D.urls && D.urls[page]) || ('?page=' + page); }
@@ -371,12 +394,14 @@ var D = __PORTAL_DATA__;
   // Overview
   // =====================================================================
   function home() {
+    var $app = ROOT.home;
     var h = new Date().getHours(), hi = h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
     var out = '<div class="head"><div><p class="eyebrow">' + esc(nice(D.today)) + '</p><h1>' + hi + '.</h1>' +
       '<p class="lede">Sales, pre-inspections and open balances, in one place. Pick a card for the full report.</p></div></div><div class="grid g3">';
     // Sales
     var s = D.sales;
-    if (!s || s.error) out += '<div class="card">' + errCard('Sales', s && s.error) + '</div>';
+    if (!s) out += loadingCard('Sales');
+    else if (s.error) out += '<div class="card">' + errCard('Sales', s.error) + '</div>';
     else {
       var a = s.approved || {};
       out += '<a class="card tile" href="' + esc(link('sales')) + '" target="_top"><div class="t">Sales <span>' + esc(s.cur) + '</span></div>' +
@@ -388,7 +413,8 @@ var D = __PORTAL_DATA__;
     }
     // Pre-inspections
     var p = D.pi, pm = null;
-    if (!p || p.error) out += '<div class="card">' + errCard('Pre-inspections', p && p.error) + '</div>';
+    if (!p) out += loadingCard('Pre-inspections');
+    else if (p.error) out += '<div class="card">' + errCard('Pre-inspections', p.error) + '</div>';
     else {
       pm = piBuild(p.pre, p, new Date()); var pk = pm.kpi;
       out += '<a class="card tile" href="' + esc(link('pre')) + '" target="_top"><div class="t">Pre-inspections <span>' + int(pk.preinspects) + ' customers</span></div>' +
@@ -400,7 +426,8 @@ var D = __PORTAL_DATA__;
     }
     // Open balances
     var o = D.ob, om = null;
-    if (!o || o.error) out += '<div class="card">' + errCard('Open balances', o && o.error) + '</div>';
+    if (!o) out += loadingCard('Open balances');
+    else if (o.error) out += '<div class="card">' + errCard('Open balances', o.error) + '</div>';
     else {
       om = obModel(o);
       out += '<a class="card tile" href="' + esc(link('balances')) + '" target="_top"><div class="t">Open balances <span>as of ' + esc(nice(om.asOf, false)) + '</span></div>' +
@@ -431,15 +458,17 @@ var D = __PORTAL_DATA__;
   // Pre-inspections
   // =====================================================================
   function pre() {
+    var $app = ROOT.pre, on = function (sel, ev, fn) { onIn($app, sel, ev, fn); };
     var p = D.pi;
-    if (!p || p.error) { $app.innerHTML = '<div class="head"><div><p class="eyebrow">Pre-inspections</p><h1>Pre-inspections</h1></div></div>' + errCard('Pre-inspections', p && p.error); return; }
+    if (!p) { $app.innerHTML = loadingPage('Pre-inspections'); return; }
+    if (p.error) { $app.innerHTML = '<div class="head"><div><p class="eyebrow">Pre-inspections</p><h1>Pre-inspections</h1></div></div>' + errCard('Pre-inspections', p && p.error); return; }
     var R = p.rules, today = new Date();
     var CU = function (id) { return R.striven + '/crm/accountdashboard.aspx?accountid=' + id; };
     var TU = function (id) { return R.striven + '/Tasks/TaskInfo.aspx?TaskID=' + id; };
     var SU = function (id) { return R.striven + '/next/crm#/sales-orders/' + id; };
     var ext = function (url, text) { return '<a href="' + esc(url) + '" target="_blank" rel="noopener" class="xl">' + esc(text) + '</a>'; };
     var allReps = (piBuild(p.pre, p, today).reps || []).map(function (r) { return r.rep; });
-    var st = { preset: 'all', start: '', end: '', rep: '', stage: '', q: '', all: false, open: null, sort: ['n', -1] };
+    var st = STATE.pre || (STATE.pre = { preset: 'all', start: '', end: '', rep: '', stage: '', q: '', all: false, open: null, sort: ['n', -1] });
 
     function render() {
       var range = st.preset === 'all' ? null : st.preset === 'custom' ? (st.start && st.end && st.start <= st.end ? { start: st.start, end: st.end } : null) : piPresetRange(st.preset, today);
@@ -584,9 +613,9 @@ var D = __PORTAL_DATA__;
         (C ? 'Previous = the same number of days just before the period. ' : '') + 'Sales rep = the rep on the sales order.</p>' +
         '<p>Straight from Striven’s pre-inspect, sales order and install reports, fetched ' + esc(p.fetched) + '. Same rules as the Pre-inspect Conversion Report.</p></div>';
 
-      var y = window.scrollY, focusId = document.activeElement && document.activeElement.id;
+      var y = window.scrollY, focusId = $app.contains(document.activeElement) && document.activeElement.id;
       $app.innerHTML = out;
-      window.scrollTo(0, y);
+      if (!$app.hidden) window.scrollTo(0, y);
       wire(focusId);
     }
     function wire(focusId) {
@@ -601,11 +630,11 @@ var D = __PORTAL_DATA__;
       on('#clear-rep', 'click', function (el, e) { e.preventDefault(); st.rep = ''; render(); });
       on('tr[data-rep]', 'click', function (el) { st.rep = el.getAttribute('data-rep'); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
       on('th[data-sort]', 'click', function (el) { var kk = el.getAttribute('data-sort'); st.sort = st.sort[0] === kk ? [kk, -st.sort[1]] : [kk, kk === 'rep' ? 1 : -1]; render(); });
-      on('[data-stage]', 'click', function (el) { st.stage = el.getAttribute('data-stage'); st.all = false; render(); var c = document.getElementById('cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
+      on('[data-stage]', 'click', function (el) { st.stage = el.getAttribute('data-stage'); st.all = false; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
       on('#f-stage button', 'click', function (el) { st.stage = el.getAttribute('data-v'); st.all = false; render(); });
       on('tr[data-c]', 'click', function (el, e) { if (e.target.closest('a')) return; var kk = el.getAttribute('data-c'); st.open = st.open === kk ? null : kk; render(); });
       on('#more', 'click', function () { st.all = true; render(); });
-      var q = document.getElementById('f-q');
+      var q = $app.querySelector('#f-q');
       if (q) { q.addEventListener('input', function () { st.q = q.value.trim().toLowerCase(); st.all = false; render(); }); if (focusId === 'f-q') { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
     }
     render();
@@ -616,10 +645,12 @@ var D = __PORTAL_DATA__;
   // Open balances
   // =====================================================================
   function balances() {
+    var $app = ROOT.balances, on = function (sel, ev, fn) { onIn($app, sel, ev, fn); };
     var o = D.ob;
-    if (!o || o.error) { $app.innerHTML = '<div class="head"><div><h1>Open balances</h1></div></div>' + errCard('Open balances', o && o.error); return; }
+    if (!o) { $app.innerHTML = loadingPage('Open balances'); return; }
+    if (o.error) { $app.innerHTML = '<div class="head"><div><h1>Open balances</h1></div></div>' + errCard('Open balances', o && o.error); return; }
     var M = obModel(o);
-    var st = { view: 'owe', q: '', all: false, open: null, band: -1 };
+    var st = STATE.balances || (STATE.balances = { view: 'owe', q: '', all: false, open: null, band: -1 });
     function render() {
       var out = '<div class="head"><div><p class="eyebrow">Open balances</p><h1>' + usd(M.owed) + ' is owed to us.</h1>' +
         '<p class="lede">' + int(M.owedN) + ' open invoices across ' + int(M.cust.filter(function (c) { return c.owed > 0; }).length) + ' customers, as of ' + esc(nice(M.asOf)) + '. ' +
@@ -667,22 +698,202 @@ var D = __PORTAL_DATA__;
         '</tbody></table></div>' + (list.length > lim ? '<button class="more" id="more">Show all ' + int(list.length) + '</button>' : '') + '</div></section>';
       out += '<p class="foot">From the Hub tab DATA_OPEN_BALANCES (Striven’s open balance report), as of ' + esc(nice(M.asOf)) + '. Ages count to that date. “Entered by” is who keyed the transaction, not its sales rep.</p>';
 
-      var y = window.scrollY, qFocus = document.activeElement && document.activeElement.id === 'f-q';
+      var y = window.scrollY, qFocus = $app.contains(document.activeElement) && document.activeElement.id === 'f-q';
       $app.innerHTML = out;
-      window.scrollTo(0, y);
+      if (!$app.hidden) window.scrollTo(0, y);
       on('#f-view button', 'click', function (el) { st.view = el.getAttribute('data-v'); st.all = false; if (st.view === 'credit') st.band = -1; render(); });
-      on('[data-band]', 'click', function (el) { var b = +el.getAttribute('data-band'); st.band = st.band === b ? -1 : b; st.view = 'owe'; render(); var c = document.getElementById('cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
+      on('[data-band]', 'click', function (el) { var b = +el.getAttribute('data-band'); st.band = st.band === b ? -1 : b; st.view = 'owe'; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
       on('#clear-band', 'click', function (el, e) { e.preventDefault(); st.band = -1; render(); });
       on('tr[data-c]', 'click', function (el) { var k = el.getAttribute('data-c'); st.open = st.open === k ? null : k; render(); });
       on('#more', 'click', function () { st.all = true; render(); });
-      var q = document.getElementById('f-q');
+      var q = $app.querySelector('#f-q');
       if (q) { q.addEventListener('input', function () { st.q = q.value.trim().toLowerCase(); render(); }); if (qFocus) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
     }
     render();
   }
 
-  try { ({ home: home, pre: pre, balances: balances }[D.page] || home)(); }
-  catch (e) { $app.innerHTML = errCard('This page', e && e.message); }
+  // =====================================================================
+  // The site: it loads once. Pages switch here (the menu stays put), each report is fetched in the background if the
+  // server's cache did not have it, and the last copy seen is kept in this browser so it shows at once next time.
+  // =====================================================================
+  var RENDER = { home: home, pre: pre, balances: balances };
+  var NAMES = { home: 'Overview', sales: 'Sales', pre: 'Pre-inspections', balances: 'Open balances' };
+  var KINDS = ['pi', 'ob', 'sales'];
+  var KIND_PAGES = { sales: ['home'], pi: ['home', 'pre'], ob: ['home', 'balances'] };
+  var NEEDS = { home: ['sales', 'pi', 'ob'], pre: ['pi'], balances: ['ob'], sales: [] };
+  var STORE = 'cf-reports-v1-', REFRESH_MS = 30 * 60 * 1000;
+  var hasRun = typeof google !== 'undefined' && google.script && google.script.run;
+  var current = null, drawn = {}, scrollAt = {}, pending = {}, failed = {}, savedAt = {}, lastSync = null;
+
+  var PAGE_OF = {};
+  Object.keys(D.urls || {}).forEach(function (k) { PAGE_OF[D.urls[k]] = k; });
+
+  function draw(page) {
+    if (!RENDER[page]) return;
+    try { RENDER[page](); } catch (e) { ROOT[page].innerHTML = errCard('This page', e && e.message); }
+  }
+  function redraw(kind) { (KIND_PAGES[kind] || []).forEach(function (pg) { if (drawn[pg]) draw(pg); }); }
+
+  // ---------- the copy kept in this browser
+  function save(kind, text) { try { localStorage.setItem(STORE + kind, JSON.stringify({ t: Date.now(), s: text })); } catch (e) { /* storage full or off: fine */ } }
+  function saved(kind) { try { var x = JSON.parse(localStorage.getItem(STORE + kind) || 'null'); return x && x.s ? x : null; } catch (e) { return null; } }
+
+  // ---------- status at the right of the menu
+  var $st = document.getElementById('pn-st');
+  function hhmm(d) { var h = d.getHours(), m = d.getMinutes(); return (h % 12 || 12) + ':' + (m < 10 ? '0' : '') + m + (h < 12 ? ' am' : ' pm'); }
+  function status() {
+    if (!$st) return;
+    var busy = KINDS.some(function (k) { return pending[k]; }) || salesPending;
+    var old = KINDS.filter(function (k) { return savedAt[k] || failed[k]; });
+    $st.className = 'pn-st' + (busy ? ' busy' : '');
+    $st.innerHTML = '<i></i><span>' + (busy ? 'Updating…' : old.length ? 'Showing the last saved copy' : lastSync ? 'Up to date · ' + hhmm(lastSync) : '') + '</span>';
+    $st.title = busy ? 'Getting the latest numbers' : old.length ? 'Could not refresh: ' + old.map(function (k) { return failed[k] || 'still loading'; }).join('; ') : '';
+  }
+
+  // ---------- one report from the server
+  function load(kind) {
+    if (pending[kind] || !hasRun) return;
+    pending[kind] = true; status();
+    google.script.run.withSuccessHandler(function (text) {
+      pending[kind] = false;
+      var v; try { v = JSON.parse(text); } catch (e) { v = { error: 'The report came back unreadable.' }; }
+      if (v && v.error && D[kind] && !D[kind].error) failed[kind] = v.error;      // keep showing what we have
+      else { D[kind] = v; delete failed[kind]; delete savedAt[kind]; if (!v.error) save(kind, text); }
+      lastSync = new Date(); status(); redraw(kind);
+    }).withFailureHandler(function (err) {
+      pending[kind] = false;
+      var msg = String(err && err.message || err);
+      if (D[kind] && !D[kind].error) failed[kind] = msg; else D[kind] = { error: msg };
+      status(); redraw(kind);
+    }).portalLoad(kind);
+  }
+  function loadMissing(first) {
+    var order = (NEEDS[first] || []).concat(KINDS);
+    order.forEach(function (k) { if (!D[k] || savedAt[k]) load(k); });
+  }
+
+  // ---------- Sales: the Sales Snapshot page in a frame under the menu
+  var salesFrame = null, salesHtml = D.salesPage || null, salesPending = false;
+  if (hasRun) {
+    // The frame borrows this page's google.script. Its own address changes (the store it shows) keep page=sales.
+    window.SITE_GOOGLE = { script: {
+      get run() { return google.script.run; },
+      url: google.script.url,
+      history: {
+        replace: function (st, q, h) { google.script.history.replace(st, Object.assign({ page: 'sales' }, q || {}), h); },
+        push: function (st, q, h) { google.script.history.push(st, Object.assign({ page: 'sales' }, q || {}), h); },
+        setChangeHandler: function () {}
+      }
+    } };
+  }
+  function loadSales() {
+    if (salesPending || salesHtml || !hasRun) return;
+    salesPending = true; status();
+    google.script.run.withSuccessHandler(function (text) {
+      salesPending = false;
+      var v; try { v = JSON.parse(text); } catch (e) { v = { error: 'The Sales page came back unreadable.' }; }
+      if (typeof v === 'string') { salesHtml = v; lastSync = new Date(); } else salesError(v && v.error);
+      status();
+      if (current === 'sales') salesMount();
+    }).withFailureHandler(function (err) {
+      salesPending = false; status(); salesError(String(err && err.message || err));
+    }).portalLoad('salesPage', D.view || '', !!D.meet);
+  }
+  function salesError(msg) {
+    document.getElementById('pg-sales').innerHTML = '<p class="sales-msg err">The Sales Snapshot could not be loaded. ' + esc(msg || '') +
+      ' <a href="' + esc(link('sales') + '&full=1') + '" target="_top" style="color:#fff">Open it on its own page</a>.</p>';
+  }
+  function salesMount() {
+    var box = document.getElementById('pg-sales');
+    if (salesFrame) return;
+    if (!salesHtml) {
+      box.innerHTML = '<p class="sales-msg">Loading the Sales Snapshot…</p>';
+      if (hasRun) loadSales(); else salesError('');
+      return;
+    }
+    var html = salesHtml.replace('<head>', '<head><script>try { window.google = parent.SITE_GOOGLE; } catch (e) {}<\/script><style>.jump .jbrand{display:none}</style>');
+    salesFrame = document.createElement('iframe');
+    salesFrame.title = 'Sales Snapshot';
+    salesFrame.setAttribute('allow', 'fullscreen');
+    salesFrame.addEventListener('load', function () {
+      try {
+        var b = salesFrame.contentDocument.body;
+        var sync = function () { document.body.classList.toggle('meet', current === 'sales' && b.classList.contains('meet')); };
+        new MutationObserver(sync).observe(b, { attributes: true, attributeFilter: ['class'] });
+        sync();
+      } catch (e) { /* the frame works on, only meeting mode keeps the menu */ }
+    });
+    box.innerHTML = '';
+    box.appendChild(salesFrame);
+    salesFrame.srcdoc = html;
+  }
+  function placeSales() {
+    var nav = document.querySelector('.pn');
+    document.getElementById('pg-sales').style.top = (nav ? nav.getBoundingClientRect().height : 52) + 'px';
+  }
+
+  // ---------- switching pages
+  function go(page, push) {
+    if (!NAMES[page]) page = 'home';
+    if (page === current) { if (page !== 'sales') window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    if (current && current !== 'sales') scrollAt[current] = window.scrollY;
+    current = page;
+    Array.prototype.forEach.call(document.querySelectorAll('.pg'), function (el) { el.hidden = el.id !== 'pg-' + page; });
+    document.body.classList.toggle('on-sales', page === 'sales');
+    document.body.classList.remove('meet');
+    Array.prototype.forEach.call(document.querySelectorAll('.pn-links a'), function (a) {
+      var on = a.getAttribute('data-pg') === page;
+      a.classList.toggle('on', on);
+      if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    try { document.title = NAMES[page] + ' | Classic Fireplace & BBQ Store'; } catch (e) { /* fine */ }
+    if (page === 'sales') {
+      placeSales(); salesMount();
+      try { var b = salesFrame && salesFrame.contentDocument.body; if (b) document.body.classList.toggle('meet', b.classList.contains('meet')); } catch (e) { /* fine */ }
+    } else {
+      if (!drawn[page]) { drawn[page] = true; draw(page); }
+      window.scrollTo(0, scrollAt[page] || 0);
+    }
+    if (push && hasRun) { try { google.script.history.push({ page: page }, { page: page }); } catch (e) { /* fine */ } }
+    NEEDS[page].forEach(function (k) { if (!D[k] && !pending[k]) load(k); });
+  }
+
+  // Links to the site's own pages (menu, logo, Overview cards) switch here instead of reloading the site.
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var a = e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    var pg = a.getAttribute('data-pg') || PAGE_OF[a.getAttribute('href')];
+    if (!pg) return;
+    e.preventDefault();
+    go(pg, true);
+  });
+  if (hasRun) {
+    try { google.script.history.setChangeHandler(function (e) { go((e.state && e.state.page) || (e.location && e.location.parameter && e.location.parameter.page) || 'home', false); }); } catch (e) { /* fine */ }
+  }
+  window.addEventListener('resize', function () { if (current === 'sales') placeSales(); });
+
+  // ---------- start
+  KINDS.forEach(function (k) {
+    if (D[k]) return;                                        // the server's cache had it: current
+    var x = saved(k);
+    if (!x) return;
+    try { D[k] = JSON.parse(x.s); savedAt[k] = x.t; } catch (e) { /* ignore a broken copy */ }
+  });
+  go(D.page || 'home', false);
+  status();
+  if (hasRun) {
+    loadMissing(current);
+    // Keep the browser's copy for next time, and get the rest of the site ready while the visitor reads.
+    setTimeout(function () {
+      KINDS.forEach(function (k) { if (D[k] && !D[k].error && !savedAt[k]) save(k, JSON.stringify(D[k])); });
+      ['home', 'pre', 'balances'].forEach(function (pg) { if (!drawn[pg] && NEEDS[pg].every(function (k) { return D[k]; })) { drawn[pg] = true; draw(pg); } });
+      loadSales();
+    }, 1200);
+    // A page left open (a meeting, a second screen) stays current: the server's cache is refreshed every 30 minutes.
+    setInterval(function () { if (!document.hidden) KINDS.forEach(load); }, REFRESH_MS);
+  }
+  if (!lastSync && KINDS.every(function (k) { return D[k] && !savedAt[k]; })) { lastSync = new Date(); status(); }
 })();
 </script>
 </body>

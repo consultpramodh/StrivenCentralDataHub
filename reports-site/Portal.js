@@ -1,7 +1,11 @@
 /**
  * Classic Fireplace & BBQ Store — the reports site.
  *
- * One web app, four pages, one navigation:
+ * One web app, four pages, one navigation. The site loads once: the menu stays at the top, and pages switch in the
+ * browser without going back to the server. doGet sends only what is already in the cache (never waits on Striven or
+ * a sheet); the page asks for anything missing with portalLoad, and keeps the last copy it saw so it can show it at
+ * once next time.
+ *
  *   Overview         ?page=home (the default)  the headline of each report, and what needs attention
  *   Sales            ?page=sales               the Sales Snapshot page, from the numbers its own project saves in the Hub
  *   Pre-inspections  ?page=pre                 from the Striven reports behind the Pre-inspect Conversion Report
@@ -24,12 +28,12 @@ const PORTAL = {
   URL_PROP: 'PORTAL_URL',                                      // optional: this web app's /exec link, for links between pages
   SALES: {
     snapTab: 'BWR_SNAPSHOT', profilesTab: 'BWR_PROFILES', profileBuckets: 200, // as in the Sales Snapshot (BWR)
-    cacheSecs: 3600,                                           // portalKeepWarm reads the Hub again every 30 minutes
+    cacheSecs: 21600,                                          // portalKeepWarm reads the Hub again every 30 minutes
     links: { order: 'https://classicfireplace.striven.com/next/crm#/sales-orders/{id}',
       customer: 'https://classicfireplace.striven.com/CRM/AccountDashboard.aspx?AccountID={id}' },
   },
   PI_PROPS: ['PREINSPECT_URL', 'SALESORDER_URL', 'INSTALL_URL'], // Script Properties: the Striven report URLs
-  PI_CACHE_SECS: 3600,                                         // portalKeepWarm refreshes it every 30 minutes
+  PI_CACHE_SECS: 21600,                                        // portalKeepWarm refreshes it every 30 minutes; kept 6 h in case a refresh fails
   // The Pre-inspect Conversion Report's rules (its CONFIG). Change them here and in that script together.
   PI_RULES: {
     striven: 'https://classicfireplace.striven.com',
@@ -41,7 +45,7 @@ const PORTAL = {
     lostDays: 90,                      // quoted but no approval this long after the visit = lost
   },
   OB_TAB: 'DATA_OPEN_BALANCES',                                // in the Hub
-  CACHE_SECS: 900,                                             // open balances change once a day at most
+  CACHE_SECS: 21600,                                           // open balances change once a day at most; portalKeepWarm rereads them
   PAGES: [['home', 'Overview', 'Home'], ['sales', 'Sales', 'Sales'], ['pre', 'Pre-inspections', 'Pre-inspect'], ['balances', 'Open balances', 'Balances']],
   TITLE: 'Classic Fireplace & BBQ Store',
 };
@@ -50,19 +54,17 @@ function doGet(e) {
   const p = (e && e.parameter) || {};
   const page = PORTAL.PAGES.some(x => x[0] === p.page) ? p.page : 'home';
   const urls = portalUrls_();
-  if (page === 'sales') return portalSalesPage_(e, portalNav_('sales', urls));
+  // The Sales Snapshot page on its own (no shared menu): the fallback when it cannot run inside the site.
+  if (page === 'sales' && p.full) return portalSalesPage_(e, portalNav_('sales', urls));
 
-  const data = { page: page, urls: urls, today: Utilities.formatDate(new Date(), PORTAL.TZ, 'yyyy-MM-dd') };
-  if (page === 'home') {
-    data.sales = portalTry_(portalSalesSummary_);
-    data.pi = portalTry_(portalPreInspections_);
-    data.ob = portalTry_(portalOpenBalances_);
-  } else if (page === 'pre') {
-    data.pi = portalTry_(portalPreInspections_);
-  } else {
-    data.ob = portalTry_(portalOpenBalances_);
-  }
-  const json = JSON.stringify(data).replace(/</g, '\\u003c');
+  // Only what the cache already holds, as JSON text spliced in as is: no sheet read, no Striven fetch, no re-parse.
+  const parts = {
+    page: JSON.stringify(page), urls: JSON.stringify(urls), view: JSON.stringify(String(p.view || '')), meet: p.meet ? 'true' : 'false',
+    today: JSON.stringify(Utilities.formatDate(new Date(), PORTAL.TZ, 'yyyy-MM-dd')),
+    sales: portalCached_('sales') || 'null', pi: portalCached_('pi') || 'null', ob: portalCached_('ob') || 'null',
+  };
+  if (page === 'sales') parts.salesPage = JSON.stringify(portalCachedSalesPage_(p.view, !!p.meet) || null);
+  const json = ('{' + Object.keys(parts).map(k => JSON.stringify(k) + ':' + parts[k]).join(',') + '}').replace(/</g, '\\u003c');
   const html = HtmlService.createHtmlOutputFromFile('Portal').getContent()
     .replace('__PORTAL_DATA__', () => json)
     .replace('<!--NAV-->', () => portalNav_(page, urls));
@@ -70,6 +72,34 @@ function doGet(e) {
   return HtmlService.createHtmlOutput(html)
     .setTitle(name + ' | ' + PORTAL.TITLE)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/**
+ * Called by the page (google.script.run) for one report it does not have yet, or to refresh one.
+ * kind: 'sales' (the Overview's numbers), 'pi', 'ob', or 'salesPage' (the Sales Snapshot page, as HTML).
+ * Returns JSON text, not an object: Apps Script hands a long string back much faster than a large object.
+ */
+function portalLoad(kind, view, meet) {
+  try {
+    if (kind === 'sales') return portalSalesSummaryJson_(false);
+    if (kind === 'pi') return JSON.stringify(portalPreInspections_(false));
+    if (kind === 'ob') return JSON.stringify(portalOpenBalances_(false));
+    if (kind === 'salesPage') return JSON.stringify(portalSalesHtml_(view, !!meet));
+    return JSON.stringify({ error: 'Unknown report: ' + kind });
+  } catch (err) {
+    return JSON.stringify({ error: String(err && err.message || err) });
+  }
+}
+
+/** A report's JSON text if the cache holds it, else ''. Never reads a sheet or Striven. */
+function portalCached_(kind) {
+  try {
+    const cache = CacheService.getScriptCache();
+    if (kind === 'sales') return cache.get('PORTAL_SALES_SUM') || '';
+    if (kind === 'pi') return portalCacheGet_(cache, 'PORTAL_PI3');
+    if (kind === 'ob') return portalCacheGet_(cache, 'PORTAL_OB2');
+  } catch (e) { /* the page will ask for it */ }
+  return '';
 }
 
 /** A report that fails to load shows its error on its own card instead of breaking the whole site. */
@@ -88,9 +118,9 @@ function portalUrls_() {
 
 /** The site's top navigation, shared by every page (also put at the top of the Sales page). */
 function portalNav_(active, urls) {
-  const links = PORTAL.PAGES.map(x => '<a href="' + urls[x[0]] + '" target="_top"' + (x[0] === active ? ' class="on" aria-current="page"' : '') + '><span class="pn-f">' + x[1] + '</span><span class="pn-s">' + x[2] + '</span></a>').join('');
+  const links = PORTAL.PAGES.map(x => '<a href="' + urls[x[0]] + '" data-pg="' + x[0] + '" target="_top"' + (x[0] === active ? ' class="on" aria-current="page"' : '') + '><span class="pn-f">' + x[1] + '</span><span class="pn-s">' + x[2] + '</span></a>').join('');
   return '<style>' +
-    '.pn{position:relative;z-index:40;background:rgba(251,251,249,.92);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid rgba(0,0,0,.08);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif}' +
+    '.pn{position:-webkit-sticky;position:sticky;top:0;z-index:40;background:rgba(251,251,249,.92);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid rgba(0,0,0,.08);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,Helvetica,Arial,sans-serif}' +
     '.pn-in{max-width:1240px;margin:0 auto;padding:0 28px;height:52px;display:flex;align-items:center;gap:28px}' +
     '.pn-logo{font-size:15px;font-weight:600;letter-spacing:-.01em;color:#1d1d1f;text-decoration:none;white-space:nowrap}' +
     '.pn-logo i{display:inline-block;width:9px;height:9px;border-radius:50%;background:#b8862b;margin-right:9px;vertical-align:1px}' +
@@ -100,9 +130,12 @@ function portalNav_(active, urls) {
     '.pn-links a.on{background:#1d1d1f;color:#fff}' +
     '.pn-s{display:none}@media (max-width:520px){.pn-f{display:none}.pn-s{display:inline}}' +
     '@media (max-width:720px){.pn-in{padding:0 14px;gap:12px}.pn-logo span{display:none}.pn-links a{padding:7px 11px;font-size:13.5px}}' +
+    '.pn-st{margin-left:auto;flex:none;font-size:12.5px;color:#6e6e73;white-space:nowrap;display:flex;align-items:center;gap:7px}' +
+    '.pn-st i{width:7px;height:7px;border-radius:50%;background:#1f7a4d;flex:none}.pn-st.busy i{background:#b8862b;animation:pnp 1s ease-in-out infinite}' +
+    '@keyframes pnp{50%{opacity:.25}}@media (max-width:720px){.pn-st span{display:none}}' +
     'body.meet .pn{display:none}.jump .jbrand{display:none}' +
-    '</style><nav class="pn" aria-label="Reports"><div class="pn-in"><a class="pn-logo" href="' + urls.home + '" target="_top"><i></i><span>Classic Fireplace</span></a>' +
-    '<div class="pn-links">' + links + '</div></div></nav>';
+    '</style><nav class="pn" aria-label="Reports"><div class="pn-in"><a class="pn-logo" href="' + urls.home + '" data-pg="home" target="_top"><i></i><span>Classic Fireplace</span></a>' +
+    '<div class="pn-links">' + links + '</div><span class="pn-st" id="pn-st" aria-live="polite"></span></div></nav>';
 }
 
 /* =========================================================================
@@ -122,23 +155,43 @@ function portalSnapshot_(force) {
   return JSON.parse(json);
 }
 
-/** ?page=sales: the Sales Snapshot's own page (SalesPage.gs) with this site's navigation on top. */
+/** ?page=sales&full=1: the Sales Snapshot's own page (SalesPage.gs) as a page of its own, with this site's navigation. */
 function portalSalesPage_(e, navHtml) {
-  let snap;
-  try { snap = portalSnapshot_(false); }
+  const p = (e && e.parameter) || {};
+  let html;
+  try { html = portalSalesHtml_(p.view, !!p.meet); }
   catch (err) {
     return HtmlService.createHtmlOutput('<!DOCTYPE html><html><body style="margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif">' + navHtml +
       '<p style="max-width:720px;margin:48px auto;padding:0 24px;color:#7a1f14">' + String(err.message).replace(/</g, '&lt;') + '</p></body></html>')
       .setTitle('Sales | ' + PORTAL.TITLE).addMetaTag('viewport', 'width=device-width, initial-scale=1');
   }
-  const p = (e && e.parameter) || {};
-  snap.start = snap.views.indexOf(p.view) >= 0 ? p.view : snap.views[0];
-  snap.meet = !!p.meet;                                        // ?page=sales&meet=1 opens it in meeting mode
-  snap.links = PORTAL.SALES.links;
-  if (snap.version !== SALES_PAGE_VERSION) console.log('Sales page ' + SALES_PAGE_VERSION + ' shows numbers saved by ' + snap.version + ': run tools/make-sales-page.js again if they differ in shape.');
-  const json = JSON.stringify(snap).replace(/</g, '\\u003c');
-  const html = SALES_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => json).replace('<body>', () => '<body>' + navHtml);
-  return HtmlService.createHtmlOutput(html).setTitle('Sales | ' + PORTAL.TITLE).addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  return HtmlService.createHtmlOutput(html.replace('<body>', () => '<body>' + navHtml))
+    .setTitle('Sales | ' + PORTAL.TITLE).addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/**
+ * The Sales Snapshot page as one HTML text, with the saved numbers spliced in as JSON text (no parse and re-stringify
+ * of the large snapshot). Inside the site it is shown in a frame under the menu; the site passes it google.script.
+ */
+function portalSalesHtml_(view, meet) {
+  const cache = CacheService.getScriptCache();
+  let json = portalCacheGet_(cache, 'PORTAL_SNAP');
+  if (!json) { portalSnapshot_(true); json = portalCacheGet_(cache, 'PORTAL_SNAP'); }
+  if (!json) throw new Error('The Sales Snapshot numbers could not be read from the Hub.');
+  return portalSalesWrap_(json, view, meet);
+}
+/** The same, but only from the cache ('' when it is not there yet). */
+function portalCachedSalesPage_(view, meet) {
+  try {
+    const json = portalCacheGet_(CacheService.getScriptCache(), 'PORTAL_SNAP');
+    return json ? portalSalesWrap_(json, view, meet) : '';
+  } catch (e) { return ''; }
+}
+function portalSalesWrap_(json, view, meet) {
+  const opts = JSON.stringify({ view: String(view || ''), meet: !!meet, links: PORTAL.SALES.links }).replace(/</g, '\\u003c');
+  const snap = '(function (s, o) { s.start = s.views.indexOf(o.view) >= 0 ? o.view : s.views[0]; s.meet = o.meet; s.links = o.links; return s; })(' +
+    json.replace(/</g, '\\u003c') + ', ' + opts + ')';
+  return SALES_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => snap);
 }
 
 /* The Sales page's customer lookup calls these two by name (google.script.run). They read the profiles the Sales
@@ -175,8 +228,16 @@ function portalLong_(key) {
 /* =========================================================================
  * Sales: the few numbers the Overview needs
  * ========================================================================= */
-function portalSalesSummary_() {
-  const snap = portalSnapshot_(false);
+function portalSalesSummaryJson_(force) {
+  const cache = CacheService.getScriptCache();
+  const hit = force ? '' : cache.get('PORTAL_SALES_SUM');
+  if (hit) return hit;
+  const json = JSON.stringify(portalSalesSummary_(force));
+  try { cache.put('PORTAL_SALES_SUM', json, PORTAL.SALES.cacheSecs); } catch (e) { /* computed again next time */ }
+  return json;
+}
+function portalSalesSummary_(force) {
+  const snap = portalSnapshot_(!!force);
   const m = snap.models['Whole company'] || snap.models[snap.views[0]];
   const fig = {};
   (m.figures || []).forEach(f => { fig[f.key] = { value: f.value, prev: f.prev, ly: f.lastYear === undefined ? null : f.lastYear }; });
@@ -206,12 +267,15 @@ function portalPreInspections_(force) {
   return out;
 }
 
-/** Every 30 minutes (installed by portalSetup): fetches the reports so no visitor waits the ~10 seconds it takes. */
+/** Every 30 minutes (installed by portalSetup): reads every report into the cache so no visitor waits (~15 seconds). */
 function portalKeepWarm() {
   const t = Date.now();
-  try { portalSnapshot_(true); } catch (e) { console.log('portalKeepWarm: Sales numbers not read (' + e.message + ')'); }
+  try { portalSalesSummaryJson_(true); } catch (e) { console.log('portalKeepWarm: Sales numbers not read (' + e.message + ')'); }
+  let ob = null;
+  try { ob = portalOpenBalances_(true); } catch (e) { console.log('portalKeepWarm: open balances not read (' + e.message + ')'); }
   const d = portalPreInspections_(true);
-  console.log('portalKeepWarm: ' + d.pre.length + ' visits, ' + d.sos.length + ' orders, ' + d.inst.length + ' install tasks in ' + (Date.now() - t) + ' ms');
+  console.log('portalKeepWarm: ' + d.pre.length + ' visits, ' + d.sos.length + ' orders, ' + d.inst.length + ' install tasks' +
+    (ob ? ', ' + ob.r.length + ' open balance rows' : '') + ' in ' + (Date.now() - t) + ' ms');
 }
 
 /** Run once from the editor after adding the three Script Properties: starts the 30-minute refresh. */
@@ -283,9 +347,9 @@ function portalCacheGet_(cache, key) {
 /* =========================================================================
  * Open balances: the Hub tab DATA_OPEN_BALANCES (refreshed from Striven's open balance report by the Hub)
  * ========================================================================= */
-function portalOpenBalances_() {
-  const cache = CacheService.getScriptCache(), key = 'PORTAL_OB';
-  const hit = cache.get(key);
+function portalOpenBalances_(force) {
+  const cache = CacheService.getScriptCache(), key = 'PORTAL_OB2';
+  const hit = force ? '' : portalCacheGet_(cache, key);
   if (hit) return JSON.parse(hit);
   const ss = SpreadsheetApp.openById(PORTAL.HUB_ID);
   const t = portalTable_(ss, PORTAL.OB_TAB, ['Customer Name', 'Open Balance']);
@@ -293,7 +357,7 @@ function portalOpenBalances_() {
     'Transaction Date', 'Open Balance', 'Created By', 'Transaction Memo'];
   const idx = keep.map(h => t.h.indexOf(h));
   const out = { h: keep, r: t.r.map(r => idx.map(i => i < 0 ? '' : r[i])) };
-  try { cache.put(key, JSON.stringify(out), PORTAL.CACHE_SECS); } catch (e) { /* read again next time */ }
+  portalCachePut_(cache, key, JSON.stringify(out), PORTAL.CACHE_SECS);
   return out;
 }
 

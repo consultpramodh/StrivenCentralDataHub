@@ -38,9 +38,28 @@ it into the Reports project.
 5. Go to **Deploy → New deployment → Web app**. Set Execute as: *Me*, and Who has access: *anyone in your
    organization* (or who you choose).
 
+## How it loads (11.2)
+
+* The site loads once. The menu stays at the top while you scroll, and Overview, Sales, Pre-inspections and Open
+  balances switch in the browser without reloading. Each page keeps its filters and scroll position when you come back.
+* `doGet` sends only what the server's cache already holds, so the first paint never waits on Striven or a sheet.
+  Anything missing is fetched in the background (`portalLoad`), with a placeholder in its place.
+* `portalKeepWarm` (every 30 minutes) fills the cache for all four pages: Sales numbers, the Overview's Sales summary,
+  the Striven pre-inspect reports and the open balances. Cached copies last 6 hours, so one failed refresh is not seen.
+* The browser keeps the last copy it saw of each report and shows it at once next time, then refreshes it. The status
+  at the right of the menu says "Updating…", "Up to date" or "Showing the last saved copy".
+* Sales runs inside the site, in a frame under the menu, with its own sticky bar. Meeting mode hides the site menu.
+  `?page=sales&full=1` opens it as a page of its own, if the frame ever cannot load.
+
 ## Pages
 
 * `…/exec`: Overview
-* `…/exec?page=sales`: Sales. Add `&view=<name>` to open a view, or `&meet=1` for meeting mode.
+* `…/exec?page=sales`: Sales. Add `&view=<name>` to open a view, or `&meet=1` for meeting mode. `&full=1` opens it on its own page.
 * `…/exec?page=pre`: Pre-inspections
 * `…/exec?page=balances`: Open balances
+
+## Updating from 11.1 to 11.2
+
+1. Paste `Portal.js` over the script file `Portal`, and `Portal.html` over the HTML file `Portal`. `SalesPage` is unchanged.
+2. Run `portalSetup` once, so the cache holds the Overview's Sales summary and the open balances as well.
+3. **Deploy → Manage deployments**, edit the web app, choose **Version: New version**, then **Deploy**. The link stays the same.
