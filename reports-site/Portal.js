@@ -3,15 +3,31 @@
  *
  * One web app, four pages, one navigation:
  *   Overview         ?page=home (the default)  the headline of each report, and what needs attention
- *   Sales            ?page=sales               the Sales Snapshot (BWR_SalesSnapshot.js), with the site's navigation
+ *   Sales            ?page=sales               the Sales Snapshot page, from the numbers its own project saves in the Hub
  *   Pre-inspections  ?page=pre                 from the Striven reports behind the Pre-inspect Conversion Report
  *   Open balances    ?page=balances            read from the Hub tab DATA_OPEN_BALANCES
  *
- * Files in the Apps Script project: BWR_SalesSnapshot.gs, Portal.gs (this file) and Portal.html (the page).
- * This file holds the web app's only doGet. Nothing here writes to any sheet.
+ * Its own Apps Script project ("Reports"), separate from the Sales Snapshot project, which keeps running as it is.
+ * Files: Portal.gs (this file), Portal.html (the site's page) and SalesPage.gs (the Sales Snapshot's page, made by
+ * tools/make-sales-page.js from sales-snapshot/BWR_SalesSnapshot.js).
+ *
+ * Read only: nothing here writes to any sheet or runs a sync. It reads what other scripts keep up to date:
+ *   Hub BWR_SNAPSHOT        the Sales Snapshot's numbers (rebuilt nightly by the Sales Snapshot project)
+ *   Hub BWR_PROFILES        its customer profiles (for the customer lookup on the Sales page)
+ *   Hub DATA_OPEN_BALANCES  Striven's open balance report (the Hub's Open Balance module)
+ *   Striven reports         pre-inspects, sales orders and install tasks (the Pre-inspect Conversion Report's three)
  */
 
 const PORTAL = {
+  HUB_ID: '13OKw69We9tsIWzEQwNOl4aAHh11qrsICSOt781O2upU',     // Striven Central Data Hub
+  TZ: 'America/Toronto',
+  URL_PROP: 'PORTAL_URL',                                      // optional: this web app's /exec link, for links between pages
+  SALES: {
+    snapTab: 'BWR_SNAPSHOT', profilesTab: 'BWR_PROFILES', profileBuckets: 200, // as in the Sales Snapshot (BWR)
+    cacheSecs: 3600,                                           // portalKeepWarm reads the Hub again every 30 minutes
+    links: { order: 'https://classicfireplace.striven.com/next/crm#/sales-orders/{id}',
+      customer: 'https://classicfireplace.striven.com/CRM/AccountDashboard.aspx?AccountID={id}' },
+  },
   PI_PROPS: ['PREINSPECT_URL', 'SALESORDER_URL', 'INSTALL_URL'], // Script Properties: the Striven report URLs
   PI_CACHE_SECS: 3600,                                         // portalKeepWarm refreshes it every 30 minutes
   // The Pre-inspect Conversion Report's rules (its CONFIG). Change them here and in that script together.
@@ -24,7 +40,7 @@ const PORTAL = {
     quoteLookbackDays: 90,             // quotes created this many days before the visit (or later) count
     lostDays: 90,                      // quoted but no approval this long after the visit = lost
   },
-  OB_TAB: 'DATA_OPEN_BALANCES',                                // in the Hub (BWR.SHEET_ID)
+  OB_TAB: 'DATA_OPEN_BALANCES',                                // in the Hub
   CACHE_SECS: 900,                                             // open balances change once a day at most
   PAGES: [['home', 'Overview', 'Home'], ['sales', 'Sales', 'Sales'], ['pre', 'Pre-inspections', 'Pre-inspect'], ['balances', 'Open balances', 'Balances']],
   TITLE: 'Classic Fireplace & BBQ Store',
@@ -34,9 +50,9 @@ function doGet(e) {
   const p = (e && e.parameter) || {};
   const page = PORTAL.PAGES.some(x => x[0] === p.page) ? p.page : 'home';
   const urls = portalUrls_();
-  if (page === 'sales') return bwrSalesPage_(e, portalNav_('sales', urls));
+  if (page === 'sales') return portalSalesPage_(e, portalNav_('sales', urls));
 
-  const data = { page: page, urls: urls, today: bwrToday_() };
+  const data = { page: page, urls: urls, today: Utilities.formatDate(new Date(), PORTAL.TZ, 'yyyy-MM-dd') };
   if (page === 'home') {
     data.sales = portalTry_(portalSalesSummary_);
     data.pi = portalTry_(portalPreInspections_);
@@ -63,7 +79,8 @@ function portalTry_(fn) {
 
 /** Links between pages. Apps Script pages run inside a frame, so every link opens in the top window. */
 function portalUrls_() {
-  const base = bwrSnapshotUrl_();
+  let base = PropertiesService.getScriptProperties().getProperty(PORTAL.URL_PROP) || '';
+  if (!base) try { base = ScriptApp.getService().getUrl() || ''; } catch (e) { base = ''; }
   const out = {};
   PORTAL.PAGES.forEach(x => { out[x[0]] = (base || '') + '?page=' + x[0]; });
   return out;
@@ -89,10 +106,77 @@ function portalNav_(active, urls) {
 }
 
 /* =========================================================================
- * Sales: the few numbers the Overview needs, from the Sales Snapshot's saved numbers (no rebuild)
+ * Sales: the Sales Snapshot's page and numbers. The Sales Snapshot project builds the numbers every night and saves a
+ * copy in the Hub tab BWR_SNAPSHOT; this project reads that copy (and keeps it in its own cache), never rebuilds it.
+ * ========================================================================= */
+function portalSnapshot_(force) {
+  const cache = CacheService.getScriptCache(), key = 'PORTAL_SNAP';
+  let json = force ? '' : portalCacheGet_(cache, key);
+  if (!json) {
+    const sh = SpreadsheetApp.openById(PORTAL.HUB_ID).getSheetByName(PORTAL.SALES.snapTab);
+    if (!sh || sh.getLastRow() < 2) throw new Error('The Hub has no Sales Snapshot numbers yet (tab ' + PORTAL.SALES.snapTab + '). Run bwrRefreshSnapshot() in the Sales Snapshot project.');
+    json = sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().filter(r => r[1] !== '')
+      .sort((a, b) => a[0] - b[0]).map(r => String(r[1])).join('');
+    portalCachePut_(cache, key, json, PORTAL.SALES.cacheSecs);
+  }
+  return JSON.parse(json);
+}
+
+/** ?page=sales: the Sales Snapshot's own page (SalesPage.gs) with this site's navigation on top. */
+function portalSalesPage_(e, navHtml) {
+  let snap;
+  try { snap = portalSnapshot_(false); }
+  catch (err) {
+    return HtmlService.createHtmlOutput('<!DOCTYPE html><html><body style="margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif">' + navHtml +
+      '<p style="max-width:720px;margin:48px auto;padding:0 24px;color:#7a1f14">' + String(err.message).replace(/</g, '&lt;') + '</p></body></html>')
+      .setTitle('Sales | ' + PORTAL.TITLE).addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  }
+  const p = (e && e.parameter) || {};
+  snap.start = snap.views.indexOf(p.view) >= 0 ? p.view : snap.views[0];
+  snap.meet = !!p.meet;                                        // ?page=sales&meet=1 opens it in meeting mode
+  snap.links = PORTAL.SALES.links;
+  if (snap.version !== SALES_PAGE_VERSION) console.log('Sales page ' + SALES_PAGE_VERSION + ' shows numbers saved by ' + snap.version + ': run tools/make-sales-page.js again if they differ in shape.');
+  const json = JSON.stringify(snap).replace(/</g, '\\u003c');
+  const html = SALES_PAGE_HTML.replace('__SNAPSHOT_JSON__', () => json).replace('<body>', () => '<body>' + navHtml);
+  return HtmlService.createHtmlOutput(html).setTitle('Sales | ' + PORTAL.TITLE).addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/* The Sales page's customer lookup calls these two by name (google.script.run). They read the profiles the Sales
+ * Snapshot project saves nightly in the Hub tab BWR_PROFILES (Key | Part | Json), as its own functions do. */
+function bwrFindCustomers(q) {
+  const X = JSON.parse(portalLong_('BWR_CPX') || 'null');
+  if (!X) return { error: 'Customer profiles are not in the Hub yet: run bwrBuildProfiles() in the Sales Snapshot project.' };
+  q = String(q || '').trim().toLowerCase();
+  if (q.length < 2) return { list: [] };
+  const byNum = X.numbers[q.replace(/^#|^so\s*/, '')], words = q.split(/\s+/);
+  return { list: X.index.filter(r => r[0] === byNum || words.every(w => String(r[1]).toLowerCase().indexOf(w) >= 0)).slice(0, 12), built: X.built };
+}
+function bwrCustomerProfile(key) {
+  key = String(key);
+  let h = 0; for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;  // the Sales Snapshot's bucket hash
+  const all = JSON.parse(portalLong_('BWR_CP' + (Math.abs(h) % PORTAL.SALES.profileBuckets)) || '{}');
+  return all[key] ? { p: all[key], links: PORTAL.SALES.links } : { error: 'That customer was not found. Profiles are rebuilt every night.' };
+}
+/** One saved profile piece from BWR_PROFILES, kept in this project's cache for an hour. */
+function portalLong_(key) {
+  const cache = CacheService.getScriptCache(), ck = 'PORTAL_' + key;
+  const hit = portalCacheGet_(cache, ck);
+  if (hit) return hit;
+  const sh = SpreadsheetApp.openById(PORTAL.HUB_ID).getSheetByName(PORTAL.SALES.profilesTab);
+  if (!sh || sh.getLastRow() < 2) return '';
+  const keys = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues(), at = [];
+  keys.forEach((r, i) => { if (String(r[0]) === key) at.push(i + 2); });
+  if (!at.length) return '';
+  const str = sh.getRange(at[0], 2, at[at.length - 1] - at[0] + 1, 2).getValues().sort((a, b) => a[0] - b[0]).map(r => String(r[1])).join('');
+  portalCachePut_(cache, ck, str, 3600);
+  return str;
+}
+
+/* =========================================================================
+ * Sales: the few numbers the Overview needs
  * ========================================================================= */
 function portalSalesSummary_() {
-  const snap = bwrSnapshotData_(false);
+  const snap = portalSnapshot_(false);
   const m = snap.models['Whole company'] || snap.models[snap.views[0]];
   const fig = {};
   (m.figures || []).forEach(f => { fig[f.key] = { value: f.value, prev: f.prev, ly: f.lastYear === undefined ? null : f.lastYear }; });
@@ -125,11 +209,12 @@ function portalPreInspections_(force) {
 /** Every 30 minutes (installed by portalSetup): fetches the reports so no visitor waits the ~10 seconds it takes. */
 function portalKeepWarm() {
   const t = Date.now();
+  try { portalSnapshot_(true); } catch (e) { console.log('portalKeepWarm: Sales numbers not read (' + e.message + ')'); }
   const d = portalPreInspections_(true);
   console.log('portalKeepWarm: ' + d.pre.length + ' visits, ' + d.sos.length + ' orders, ' + d.inst.length + ' install tasks in ' + (Date.now() - t) + ' ms');
 }
 
-/** Run once from the editor after adding the three Script Properties. */
+/** Run once from the editor after adding the three Script Properties: starts the 30-minute refresh. */
 function portalSetup() {
   const props = PropertiesService.getScriptProperties();
   const missing = PORTAL.PI_PROPS.filter(k => !String(props.getProperty(k) || '').trim());
@@ -163,7 +248,7 @@ function portalFetchPreInspections_() {
   return {
     pre: pre.map(p => pick(p, ['Number', 'StartDate', 'AssignedTo', 'Status', 'RequestedBy', 'CustomerCustomerId', 'CustomerName', 'CustomerNumber'])),
     sos: sos, inst: inst, reps: Object.keys(reps), rules: PORTAL.PI_RULES,
-    fetched: Utilities.formatDate(new Date(), BWR.TZ, "MMM d, h:mm a"),
+    fetched: Utilities.formatDate(new Date(), PORTAL.TZ, "MMM d, h:mm a"),
   };
 }
 
@@ -202,7 +287,7 @@ function portalOpenBalances_() {
   const cache = CacheService.getScriptCache(), key = 'PORTAL_OB';
   const hit = cache.get(key);
   if (hit) return JSON.parse(hit);
-  const ss = SpreadsheetApp.openById(BWR.SHEET_ID);
+  const ss = SpreadsheetApp.openById(PORTAL.HUB_ID);
   const t = portalTable_(ss, PORTAL.OB_TAB, ['Customer Name', 'Open Balance']);
   const keep = ['Fetched At', 'Customer Number', 'Customer Name', 'Transaction Type', 'Transaction Number', 'Transaction Amount',
     'Transaction Date', 'Open Balance', 'Created By', 'Transaction Memo'];
@@ -231,7 +316,7 @@ function portalTable_(ss, name, mustHave) {
   while (width > 0 && !h[width - 1]) width--;
   const r = [];
   for (let i = at + 1; i < vals.length; i++) {
-    const row = vals[i].slice(0, width).map(c => c instanceof Date ? Utilities.formatDate(c, BWR.TZ, 'yyyy-MM-dd') : c);
+    const row = vals[i].slice(0, width).map(c => c instanceof Date ? Utilities.formatDate(c, PORTAL.TZ, 'yyyy-MM-dd') : c);
     if (row.some(c => c !== '' && c !== null)) r.push(row);
   }
   return { h: h.slice(0, width), r: r };
