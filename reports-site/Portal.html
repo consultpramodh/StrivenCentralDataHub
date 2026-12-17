@@ -193,6 +193,12 @@
   #pg-sales .sales-msg { max-width: 720px; margin: 48px auto; padding: 0 24px; color: #c9d3d8; font-size: 15px; }
   #pg-sales .sales-msg.err { color: #ffb4a8; }
   body.on-sales { overflow: hidden; }
+  /* The menu never moves: it is pinned to the top, and only the page under it scrolls (its own scroll area, so it
+     holds wherever Google's web app frame puts the page) */
+  html, body { height: 100%; overflow: hidden; }
+  body > nav.pn { position: fixed; top: 0; left: 0; right: 0; }
+  #scr { position: fixed; top: 53px; left: 0; right: 0; bottom: 0; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  body.on-sales #scr { display: none; }
   body.meet #pg-sales { top: 0 !important; }
 
   @media (max-width: 1080px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g3 { grid-template-columns: minmax(0, 1fr); } .tile { min-height: 0; } }
@@ -212,12 +218,15 @@
 </head>
 <body>
 <!--NAV-->
+<div id="scr">
 <main class="wrap pg" id="pg-home" hidden></main>
 <main class="wrap pg" id="pg-pre" hidden></main>
 <main class="wrap pg" id="pg-balances" hidden></main>
+</div>
 <div class="pg" id="pg-sales" hidden></div>
 <script>
 var D = __PORTAL_DATA__;
+var SCR = document.getElementById('scr');
 (function () {
   'use strict';
   var ROOT = { home: document.getElementById('pg-home'), pre: document.getElementById('pg-pre'), balances: document.getElementById('pg-balances') };
@@ -761,9 +770,9 @@ var D = __PORTAL_DATA__;
         (C ? 'Previous = the same number of days just before the period. ' : '') + 'Sales rep = the rep on the sales order.</p>' +
         '<p>Straight from Striven’s pre-inspect, sales order and install reports, fetched ' + esc(p.fetched) + '. Same rules as the Pre-inspect Conversion Report.</p></div>';
 
-      var y = window.scrollY, focusId = $app.contains(document.activeElement) && document.activeElement.id;
+      var y = SCR.scrollTop, focusId = $app.contains(document.activeElement) && document.activeElement.id;
       $app.innerHTML = out;
-      if (!$app.hidden) window.scrollTo(0, y);
+      if (!$app.hidden) SCR.scrollTo(0, y);
       wire(focusId);
     }
     function wire(focusId) {
@@ -776,7 +785,7 @@ var D = __PORTAL_DATA__;
       on('#f-end', 'change', function (el) { st.end = el.value; render(); });
       on('#f-rep', 'change', function (el) { st.rep = el.value; st.open = null; render(); });
       on('#clear-rep', 'click', function (el, e) { e.preventDefault(); st.rep = ''; render(); });
-      on('[data-rep]', 'click', function (el) { st.rep = el.getAttribute('data-rep'); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+      on('[data-rep]', 'click', function (el) { st.rep = el.getAttribute('data-rep'); render(); SCR.scrollTo({ top: 0, behavior: 'smooth' }); });
       on('th[data-sort]', 'click', function (el) { var kk = el.getAttribute('data-sort'); st.sort = st.sort[0] === kk ? [kk, -st.sort[1]] : [kk, kk === 'rep' ? 1 : -1]; render(); });
       on('[data-stage]', 'click', function (el) { st.stage = el.getAttribute('data-stage'); st.all = false; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
       on('#f-stage button', 'click', function (el) { st.stage = el.getAttribute('data-v'); st.all = false; render(); });
@@ -853,9 +862,9 @@ var D = __PORTAL_DATA__;
         '</tbody></table></div>' + (list.length > lim ? '<button class="more" id="more">Show all ' + int(list.length) + '</button>' : '') + '</div></section>';
       out += '<p class="foot">' + (o.src === 'striven' ? 'Straight from Striven’s open balance report, fetched ' + esc(obFetchedText(o)) + ' (every 30 minutes).' : 'From the Hub tab DATA_OPEN_BALANCES (a copy of Striven’s open balance report), as of ' + esc(nice(M.asOf)) + '.') + ' Ages count to that date. “Entered by” is who keyed the transaction, not its sales rep.</p>';
 
-      var y = window.scrollY, qFocus = $app.contains(document.activeElement) && document.activeElement.id === 'f-q';
+      var y = SCR.scrollTop, qFocus = $app.contains(document.activeElement) && document.activeElement.id === 'f-q';
       $app.innerHTML = out;
-      if (!$app.hidden) window.scrollTo(0, y);
+      if (!$app.hidden) SCR.scrollTo(0, y);
       on('#f-view button', 'click', function (el) { st.view = el.getAttribute('data-v'); st.all = false; if (st.view === 'credit') st.band = -1; render(); });
       on('[data-band]', 'click', function (el) { var b = +el.getAttribute('data-band'); st.band = st.band === b ? -1 : b; st.view = 'owe'; render(); var c = $app.querySelector('#cust'); if (c) c.scrollIntoView({ behavior: 'smooth' }); });
       on('[data-top]', 'click', function (el) { st.open = el.getAttribute('data-top'); st.view = 'owe'; st.band = -1; st.q = ''; render(); var r = $app.querySelector('tr[data-c="' + st.open + '"]'); if (r) r.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
@@ -991,8 +1000,8 @@ var D = __PORTAL_DATA__;
   // ---------- switching pages
   function go(page, push) {
     if (!NAMES[page]) page = 'home';
-    if (page === current) { if (page !== 'sales') window.scrollTo({ top: 0, behavior: 'smooth' }); return; }
-    if (current && current !== 'sales') scrollAt[current] = window.scrollY;
+    if (page === current) { if (page !== 'sales') SCR.scrollTo({ top: 0, behavior: 'smooth' }); return; }
+    if (current && current !== 'sales') scrollAt[current] = SCR.scrollTop;
     current = page;
     Array.prototype.forEach.call(document.querySelectorAll('.pg'), function (el) { el.hidden = el.id !== 'pg-' + page; });
     document.body.classList.toggle('on-sales', page === 'sales');
@@ -1008,7 +1017,7 @@ var D = __PORTAL_DATA__;
       try { var b = salesFrame && salesFrame.contentDocument.body; if (b) document.body.classList.toggle('meet', b.classList.contains('meet')); } catch (e) { /* fine */ }
     } else {
       if (!drawn[page]) { drawn[page] = true; draw(page); }
-      window.scrollTo(0, scrollAt[page] || 0);
+      SCR.scrollTo(0, scrollAt[page] || 0);
     }
     if (push && hasRun) { try { google.script.history.push({ page: page }, { page: page }); } catch (e) { /* fine */ } }
     NEEDS[page].forEach(function (k) { if (!D[k] && !pending[k]) load(k); });

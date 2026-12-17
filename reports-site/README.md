@@ -75,6 +75,8 @@ it into the Reports project.
   pre-inspections. The URL holds an access key, so it is never in code: it comes from this project's Script Property
   `STRIVEN_OPEN_BALANCE_REPORT_URL` if set, otherwise from the Hub's private tab `OPEN_BALANCE_PRIVATE_CONFIG`. If
   Striven cannot be read, the page falls back to the Hub tab `DATA_OPEN_BALANCES` and says how old it is.
+- The menu is pinned to the top of every page: it no longer relies on the page scrolling (sticky), the page area under
+  it scrolls on its own, so the menu stays put however Google's web app frame lays the page out.
 
 Update: paste Portal.js into Portal.gs and Portal.html into Portal, save, then Deploy → Manage deployments → edit →
 New version → Deploy. Run `portalKeepWarm` once to load the fresh open balances now (no new setup needed).
